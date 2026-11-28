@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from numbers import Integral
 
 
 @dataclass(frozen=True)
@@ -13,6 +14,9 @@ class MGPConfig:
     a_sigma: float = 1.0
     b_sigma: float = 1.0
     precision: str = "float64"
+    cavi_init_method: str = "spectral"
+    gibbs_init_method: str = "spectral_varimax"
+    init_seed: int = 2026
     tol: float = 0.1
     drop_budget: float = 0.5
     max_iter: int = 1000
@@ -36,6 +40,13 @@ class MGPConfig:
             raise ValueError("K, thin and batch_size must be positive")
         if self.precision not in ("float32", "float64"):
             raise ValueError("precision must be 'float32' or 'float64'")
+        if self.cavi_init_method not in ("spectral", "spectral_varimax"):
+            raise ValueError("cavi_init_method must be 'spectral' or 'spectral_varimax'")
+        if self.gibbs_init_method not in ("spectral_varimax", "prior"):
+            raise ValueError("gibbs_init_method must be 'spectral_varimax' or 'prior'")
+        if (isinstance(self.init_seed, bool)
+                or not isinstance(self.init_seed, Integral) or self.init_seed < 0):
+            raise ValueError("init_seed must be a nonnegative integer")
         if not 0 <= self.burn_in < self.n_iter:
             raise ValueError("burn_in must satisfy 0 <= burn_in < n_iter")
         if (self.n_iter - self.burn_in) // self.thin < 1:

@@ -155,6 +155,7 @@ def build_and_execute():
         ('Input', 'X_scaled', 'X_scaled'),
         ('K', 50, 50),
         ('Precision', 'float64', 'float32'),
+        ('Initialization', cavi_fit['initialization_method'], gs_fit['initialization_method']),
         ('Prior', 'nu=3, a1=2.1, a2=3.1, a_sigma=1, b_sigma=1', 'same'),
         ('RSP status', cavi_d['rsp']['status_code'], gs_d['rsp']['status_code']),
         ('Score weighting', 'loading_column_l2_norm', 'loading_column_l2_norm'),

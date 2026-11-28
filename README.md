@@ -43,7 +43,7 @@ factor loadings.
 ```bash
 pip install -e .                    # runtime: jax, jaxlib, numpy
 pip install -e ".[plot,ess,rsp]"    # optional: matplotlib, arviz, optax
-pip install -e ".[test]"            # optional: scipy (numerical checks, scipy RSP backend)
+pip install -e ".[test]"            # optional: pytest and scipy (numerical checks)
 ```
 
 Optional dependencies are imported lazily. You can also simply put the
@@ -59,7 +59,7 @@ X = np.random.default_rng(0).normal(size=(200, 50))  # (n, p) observations
 
 # Exact MCMC (default working precision: float32)
 gs = GibbsMGP(K=10, n_iter=4000, burn_in=2000, seed=2025,
-              standardize=True).fit(X)
+              center=True, standardize=True).fit(X)
 
 gs.B_hat_          # (p, K) posterior-mean loadings (standardized scale)
 gs.Sigma_          # (p, p) plug-in covariance estimate
@@ -101,8 +101,10 @@ with `δ₁ ~ Ga(a₁, 1)`, `δ_l ~ Ga(a₂, 1)` for `l ≥ 2`, and
 increasing, later columns are shrunk progressively harder — the mechanism
 behind automatic factor selection with an overfitted `K`.
 
-Unified defaults: `ν = 3`, `a₁ = 2.1`, `a₂ = 3.1`, `a_σ = 1`, `b_σ = 0.3`
-(`a₁/a₂` follow Durante (2017); `a_σ/b_σ` are the paper's Section 4.1 values).
+Unified implementation defaults: `ν = 3`, `a₁ = 2.1`, `a₂ = 3.1`, `a_σ = 1`,
+`b_σ = 0.3`, and `center=False` (`a₁/a₂` follow Durante (2017); `a_σ` and
+`b_σ` match the paper's Section 4.1 calibration). Set `center=True` when
+input columns need centering for the zero-mean model.
 
 ## Working precision
 
@@ -135,19 +137,83 @@ mgp.get_precision()                     # -> "float64"
   large `|ELBO|` can stop early on ELBO jitter.
 - JAX's x64 mode is enabled at import (needed for float64; harmless for float32).
 
-## Standardization
+## Initialization
 
-The MGP prior is calibrated for **unit-variance columns** (fixed unit loading
-scale, `b_σ = 0.3`); `MGP_CAVI.md` states the same requirement. Use
-`standardize=True` unless your columns already have unit sample variance:
+`CaviMGP` defaults to the varimax spectral initialization adapted from
+[LH_BFM@57f74c3](https://github.com/kexiongwen/LH_BFM/tree/57f74c3c2aca90b44b0210f0917854c389223ef6).
+`GibbsMGP` defaults to the prior initialization from the authors' MATLAB
+sampler.
+
+| Estimator | Default `init_method` | Other supported methods |
+| --- | --- | --- |
+| `CaviMGP` | `"spectral_varimax"` | `"spectral"` |
+| `GibbsMGP` | `"prior"` | `"spectral_varimax"` |
+
+`GibbsMGP(K=50, seed=2025)` sets all loadings to zero and draws the residual
+precisions (`σ_j⁻²`), local precisions (`φ_jk`), and global multipliers
+(`δ_k`) independently from the configured Gamma priors in the Model section
+(shape, rate). The Gibbs `seed` controls these draws and the subsequent
+sweeps. [MATLAB initialization](https://github.com/david-dunson/sparse_bayesian_infinite_factor_models/blob/3aaef5bc69eff799877fcd1098eea94404470f1f/spfactcovest_mgploadings.m#L48-L63)
+
+The spectral start uses a host-float64 thin SVD after coercion to the working
+precision, retains `min(K, numerical_rank)` directions, and sets loading means
+to `Q_r D_r / sqrt(n)`. Per-variable residual second moments, with a 5% floor,
+seed the noise. CAVI additionally starts with `V_j = (noise_j / n) I_K` and
+refreshes the MGP shrinkage/noise factors before evaluating its initial ELBO.
+`spectral_varimax` rotates only the retained directions. When `K` exceeds the
+numerical rank, CAVI initializes each surplus loading mean to zero and gives
+it the same positive starting variance `noise_j / n` as the other loadings in
+row `j`. Gibbs with `init_method="spectral_varimax"` draws the surplus
+loadings with `np.random.default_rng(init_seed)`, with expected total squared
+loading per row bounded by 1% of the noise seed. Both spectral starts stably
+order the columns by decreasing sums of fourth-root second moments.
 
 ```python
-gs = GibbsMGP(K=10, standardize=True).fit(X)
+vi = CaviMGP(K=50).fit(X)
+gs = GibbsMGP(K=50, seed=2025).fit(X)
+
+vi_spectral = CaviMGP(K=50, init_method="spectral").fit(X)
+gs_spectral = GibbsMGP(
+    K=50, init_method="spectral_varimax", init_seed=2026, seed=2025,
+).fit(X)
+
+vi.initialization_method_   # "spectral_varimax"
+gs.initialization_method_   # "prior"
+vi.initialization_info_     # numerical rank, tail columns, permutation, ...
+vi.initialization_sec_
+```
+
+The CAVI `init_seed` argument is accepted for compatibility. Both CAVI
+spectral starts are deterministic. Passing `initial_state` uses the supplied
+loading and score moments, including any nonzero means in surplus columns,
+and records `initialization_method_ == "provided"`. Spectral initialization
+requires `n >= 2` and nonconstant columns in the working precision.
+
+**Migration:** CAVI's PPCA initializer and its `r` / `v0` parameters have been
+removed, as has the previous Gibbs principal-factor initialization. `CaviMGP`
+and `CAVI` now default to `init_method="spectral_varimax"`; pass
+`init_method="spectral"` to keep the unrotated spectral start. `GibbsMGP`
+and `GS_MGP` now default to `init_method="prior"`; pass
+`init_method="spectral_varimax"` to keep the previous Gibbs spectral start.
+Existing fitted results and experiment checkpoints are not silently
+reinterpreted.
+
+## Standardization
+
+The reference MGP prior is calibrated for **unit-variance columns** (fixed unit
+loading scale and `b_σ = 0.3`, the paper's Section 4.1 calibration and the
+implementation default). Use `standardize=True, center=True` unless your columns already
+have unit sample variance:
+
+```python
+gs = GibbsMGP(K=10, center=True, standardize=True).fit(X)
 gs.x_offset_   # (p,) column means
 gs.x_scale_    # (p,) sample standard deviations (ddof=1)
 ```
 
-- `standardize=False` (default) only centers the data and warns when column
+- `center=False` (default) leaves the input uncentered. Set `center=True` to
+  subtract column means for the zero-mean model.
+- `standardize=False` (default) does not scale the data and warns when column
   standard deviations deviate strongly from 1 (max > 10 or min < 0.1).
 - `standardize=True` centers and scales each column (`ddof=1`; zero-variance
   columns keep scale 1) and requires `center=True`.
@@ -222,6 +288,7 @@ explicitly supplied non-finite `reference=` is a caller `ValueError`. With
 ```text
 mgp/                 package: estimators and inference engines (_gs, _vi, _rsp)
 examples/            demo1.ipynb, demo2.ipynb (executed notebooks)
+tests/               spectral-initialization and MGP ELBO numerical contracts
 MGP_CAVI.md          mean-field CAVI specification note
 Factor_Switching.md  rotation-sign-permutation alignment note
 pyproject.toml       packaging metadata (version 0.2.1)

@@ -6,14 +6,13 @@ multiplicative gamma process (MGP) shrinkage prior (Bhattacharya &
 Dunson, 2011, "Sparse Bayesian infinite factor models", Biometrika 98,
 291-306, Section 3.1, fixed truncation level).
 
-Orchestrates one full sweep of the sampler by calling, in order (each
-step is an exact full conditional):
+Each fixed-K sweep follows the block order of the authors' MATLAB sampler.
+Step numbers below refer to the full conditionals in Section 3.1.
 
     1. eta_sample    : eta_i | B, Omega, x_i            (i = 1..n)   [Step 3]
-    2. shrinkage     : phi | B, tau  [Step 4];  delta | B, phi  [Step 5]
-                       -> D = 1/sqrt(phi tau)
-    3. sigma2_sample : sigma_j^{-2} | X_{.j}, B_j, eta  (j = 1..p)  [Step 2]
-    4. B_sample      : B_j | X_{.j}, eta, D, sigma_j^2  (j = 1..p)  [Step 1]
+    2. B_sample      : B_j | X_{.j}, eta, D, sigma_j^2  (j = 1..p)  [Step 1]
+    3. shrinkage     : phi | B, tau [Step 4], then delta | B, phi [Step 5]
+    4. sigma2_sample : sigma_j^{-2} | X_{.j}, B_j, eta  (j = 1..p)  [Step 2]
 
 Model:
     x_i = B eta_i + eps_i,
@@ -99,7 +98,7 @@ from .eta_sample import eta_sample
 from .Shrinkage import prior_scales, shrinkage
 from .Sigma2_sample import sigma2_sample
 
-__all__ = ["GS_MGP", "Initialization"]
+__all__ = ["GS_MGP"]
 
 _F64 = jnp.float64  # working precision of the whole package (x64 enabled at import)
 
@@ -112,84 +111,8 @@ _CHUNK = 500
 _CHUNK_BYTES = 256 * 2 ** 20
 
 
-def Initialization(X: jax.Array, r: int) -> tuple[jax.Array, float]:
-    r"""Principal-factor initialization for (B, sigma2).
-
-    Eigen-decomposition of the sample covariance (X is assumed
-    column-centered, as the model has zero mean): with
-    M = X.T / sqrt(n - 1), M M^T = X^T X / (n - 1) = Sigma_hat, and
-    eigenvalues s_i^2 of Sigma_hat (descending),
-
-        sigma2_hat = mean of the trailing eigenvalues {s_i^2}_{i > r},
-        B0         = U_r diag( sqrt(s_1^2 - sigma2_hat, ...) ),
-
-    so that B0 B0^T = U_r diag(s_i^2 - sigma2_hat) U_r^T is the rank-r
-    PSD approximation of Sigma_hat - sigma2_hat I (the factor model
-    decomposes Sigma = B B^T + sigma2 I at initialization).
-
-    Implementation notes:
-    * the top-r eigenpairs come from one jnp.linalg.eigh of the p x p
-      covariance -- deterministic; runs ONCE per chain;
-    * the trailing eigenvalues are summed DIRECTLY from the ascending
-      eigh spectrum (every eigenvalue is already computed, so no
-      identity is needed): the trace identity
-      sum_{i > r} s_i^2 = tr(Sigma_hat) - sum_{i <= r} s_i^2
-      is exact only in exact arithmetic and cancels catastrophically in
-      float32 when the noise floor is small relative to the leading
-      spectrum (the strong-signal regime; the same pattern as the _vi
-      PPCA fix of 2026-10-22, here propagated to this initializer);
-    * the denominator is min(n - 1, p) - r: column-centered X has rank
-      at most min(n - 1, p), so this is exactly the number of trailing
-      eigenvalues that can be nonzero;
-    * s_i^2 - sigma2_hat is floored at 0: top-r components below the
-      noise floor initialize to a zero column instead of NaN.
-
-    Parameters
-    ----------
-    X : array-like, shape (n, p)
-        Column-centered data matrix.
-    r : int
-        Number of leading factors, 1 <= r <= min(n, p) - 2.
-
-    Returns
-    -------
-    B0 : jnp.ndarray, shape (p, r), float64
-        Initial loading matrix.
-    sigma2_hat : float
-        Noise-floor variance estimate (scalar; broadcast to (p,) by the
-        caller for the initial Omega diagonal).
-    """
-    X = jnp.asarray(X, dtype=_F64)
-    n, p = X.shape
-    if not 1 <= r <= min(n, p) - 2:
-        raise ValueError(
-            f"r must be in [1, min(n, p) - 2] = [1, {min(n, p) - 2}], got {r}"
-        )
-
-    M = X.T / jnp.sqrt(jnp.asarray(n - 1, dtype=_F64))  # (p, n)
-    C = M @ M.T                                          # sample cov (p, p)
-    evals, evecs = jnp.linalg.eigh(C)                    # ascending order
-
-    # top-r eigenpairs, descending
-    s2 = evals[::-1][:r]
-    U = evecs[:, ::-1][:, :r]
-
-    # mean trailing eigenvalue, summed directly from the ascending
-    # spectrum (eigh returns every eigenvalue; the trace identity
-    # tr(C) - sum(top r) cancels catastrophically in float32 when the
-    # trailing sum is small relative to the leading spectrum).
-    # Exactly min(n - 1, p) - r trailing eigenvalues can be nonzero for
-    # column-centered X.
-    tail = evals[: p - r].sum()
-    sigma2_hat = jnp.maximum(tail / (min(n - 1, p) - r), 0.0)
-
-    B0 = U * jnp.sqrt(jnp.maximum(s2 - sigma2_hat, 0.0))[None, :]
-    return B0, float(sigma2_hat)
-
-
 def _sweep(state, key, X, nu, a1, a2, a_sigma, b_sigma):
-    """One full Gibbs sweep: eta -> shrinkage -> sigma2 -> B
-    (paper steps 3 -> 4,5 -> 2 -> 1).
+    """One MATLAB-ordered Gibbs sweep (paper steps 3 -> 1 -> 4 -> 5 -> 2).
 
     Scalar hyperparameters are traced, so changing them does not
     trigger recompilation.  This stays UN-jitted: it is compiled inline
@@ -197,16 +120,12 @@ def _sweep(state, key, X, nu, a1, a2, a_sigma, b_sigma):
     """
     B, sigma2, phi, log_delta = state
     k_eta, k_sh, k_s2, k_B = jax.random.split(key, 4)
-    # 1. latent factors (paper step 3; fresh draw from the exact
-    #    conditional given (B, sigma2), not carried state)
     eta = eta_sample(k_eta, X, B, sigma2)
-    # 2. shrinkage parameters (paper steps 4, 5): phi, delta;
-    #    D = prior standard deviations for the B step
-    D, phi, log_delta = shrinkage(k_sh, B, phi, log_delta, a1, a2, nu)
-    # 3. idiosyncratic variances (paper step 2, gamma on the precision)
-    sigma2 = sigma2_sample(k_s2, X, B, eta, a_sigma, b_sigma)
-    # 4. loading matrix (paper step 1, block draw of all p rows)
+    # The loading draw uses the shrinkage and residual variance entering this sweep.
+    D = prior_scales(phi, log_delta)
     B = B_sample(k_B, X, D, eta, sigma2)
+    _, phi, log_delta = shrinkage(k_sh, B, phi, log_delta, a1, a2, nu)
+    sigma2 = sigma2_sample(k_s2, X, B, eta, a_sigma, b_sigma)
     return (B, sigma2, phi, log_delta), (B, sigma2)
 
 
@@ -349,16 +268,18 @@ def GS_MGP(
     X: jax.Array,
     K: int,
     nu: float = 3.0,
-    a1: float = 2.0,
-    a2: float = 2.0,
+    a1: float = 2.1,
+    a2: float = 3.1,
     a_sigma: float = 1.0,
     b_sigma: float = 0.3,
-    n_iter: int = 2000,
-    burn_in: int = 1000,
-    thin: int = 1,
+    n_iter: int = 10000,
+    burn_in: int = 5000,
+    thin: int = 10,
     seed: int | None = None,
     verbose: bool = True,
     graph: bool = False,
+    init_method: str = "prior",
+    init_seed: int = 2026,
 ) -> dict:
     r"""Gibbs sampler for the Bayesian factor model with the MGP
     shrinkage prior (Bhattacharya & Dunson, 2011, Section 3.1, fixed
@@ -369,16 +290,18 @@ def GS_MGP(
     paper's Section 3.1):
 
         1. eta    ~ pi(eta | B, sigma2, X)              [eta_sample]
-        2. phi    ~ pi(phi | B, tau)                    [Shrinkage step 4]
-           delta  ~ pi(delta | B, phi)                  [Shrinkage step 5]
-        3. sigma2 ~ pi(sigma2 | B, eta, X)              [sigma2_sample]
-        4. B      ~ pi(B | eta, sigma2, phi, tau, X)    [B_sample]
+        2. B      ~ pi(B | eta, sigma2, phi, tau, X)    [B_sample]
+        3. phi    ~ pi(phi | B, tau)                    [Shrinkage step 4]
+           delta_h ~ pi(delta_h | B, phi, delta_{-h})    [step 5, h = 1..K]
+        4. sigma2 ~ pi(sigma2 | B, eta, X)              [sigma2_sample]
 
     Parameters
     ----------
     X : array-like, shape (n, p)
-        Column-centered data matrix, coerced to the working precision
-        (float32 by default).
+        Input data matrix, used as supplied and coerced to the working
+        precision (float32 by default).  No additional centering or scaling
+        is applied, matching ``GibbsMGP(center=False, standardize=False)``;
+        use the estimator wrapper when preprocessing is required.
     K : int
         Truncation level of the loading matrix (number of columns);
         must be an integer >= 1 (integral floats are coerced).  An
@@ -394,17 +317,19 @@ def GS_MGP(
         delta_1 ~ Ga(a1, 1), delta_l ~ Ga(a2, 1); both > 0.  The paper
         (Section 4.1) instead places Ga(2, 1) hyperpriors on them and
         updates them by Metropolis-Hastings (their Step 6) -- omitted
-        here by design (see the module docstring); the defaults equal
-        the Ga(2, 1) prior means.  The tau_h are stochastically
+        here by design (see the module docstring).  The defaults 2.1/3.1
+        follow Durante (2017), matching :class:`mgp.GibbsMGP`.  The tau_h are stochastically
         increasing under a2 > 1 (a RuntimeWarning fires otherwise) and
         the paper's Theorem 1 truncation bound additionally wants
         a2 > 2.
     a_sigma, b_sigma : float
         Hyperparameters of the gamma prior on the idiosyncratic
         PRECISION, sigma_j^{-2} ~ Ga(a_sigma, b_sigma); both > 0.
-        Paper Section 4.1 defaults: a_sigma = 1, b_sigma = 0.3.
+        Implementation default: a_sigma = 1, b_sigma = 0.3, matching the
+        paper's Section 4.1 calibration.
     n_iter, burn_in, thin : int
         Total sweeps, discarded initial sweeps, and keep-every-thin.
+        Defaults are 10000, 5000 and 10, retaining 500 draws.
     seed : int or None
         Seed for jax.random.PRNGKey.  None draws a random seed.  The
         same seed (on the same backend) reproduces the same chain,
@@ -420,6 +345,15 @@ def GS_MGP(
         fixed seed still reproduces the chain.  Requires a GPU backend;
         on CPU/TPU a RuntimeWarning is issued and the run proceeds with
         the plain runners.
+    init_method : {"prior", "spectral_varimax"}, default "prior"
+        The prior start sets all loadings to zero and independently draws
+        residual precisions, local precisions and column multipliers from
+        their configured priors using ``seed``.  The spectral start
+        rotates and orders thin-SVD loadings and uses a residual variance
+        seed per variable.
+    init_seed : nonnegative int, default 2026
+        NumPy seed used only for spectral loading columns beyond the
+        numerical data rank.
 
     Returns
     -------
@@ -433,17 +367,23 @@ def GS_MGP(
         "D_last"  : (p, K) prior scales 1/sqrt(phi tau) of the final
                     state (deterministic in the final shrinkage state);
         "seed"    : the seed actually used;
+        "initialization_method", "initialization_info" : selected
+                    starting method and its diagnostics;
         "runtime_sec" : wall-clock seconds of the scan loop (excludes
                     the ahead-of-time JIT compilation).
 
-    Initialization: principal-factor initialization (see Initialization)
-    with r = min(K, min(n, p) - 2) leading factors; remaining columns of
-    B start at zero, every sigma_j^2 starts at the noise-floor estimate,
-    phi starts at 1 (the prior mean of Ga(nu/2, nu/2)), and log delta
-    starts at log(a1, a2, ..., a2).
+    Initialization: the default prior start sets every loading to zero
+    and draws the shrinkage and noise precisions from their priors.  The
+    optional spectral-varimax start uses sorted, rotated thin-SVD
+    loadings and per-variable residual noise, and sets phi to 1 and log
+    delta to log(a1, a2, ..., a2).
     Memory note: the B chain costs S*p*K*itemsize(working dtype) bytes on
     the host -- use thinning for very large p.
     """
+    if not isinstance(init_method, str) or init_method not in (
+        "spectral_varimax", "prior",
+    ):
+        raise ValueError("init_method must be 'spectral_varimax' or 'prior'")
     if seed is None:
         seed = int.from_bytes(os.urandom(4), "little")
     key = jax.random.PRNGKey(seed)
@@ -501,21 +441,43 @@ def GS_MGP(
         )
 
     n, p = X.shape
-    if min(n, p) < 3:
-        raise ValueError(
-            f"need min(n, p) >= 3 for initialization, got (n, p) = ({n}, {p})"
-        )
 
     # ---- initialize ---------------------------------------------------------
-    r = min(K, min(n, p) - 2)
-    B0, s2_0 = Initialization(X, r)
-    B = jnp.zeros((p, K), dtype=_F64).at[:, :r].set(B0)
-    sigma2 = jnp.full((p,), s2_0, dtype=_F64)
-    phi = jnp.ones((p, K), dtype=_F64)
-    log_delta = jnp.log(jnp.concatenate([
-        jnp.asarray([a1], dtype=_F64),
-        jnp.full((K - 1,), a2, dtype=_F64),
-    ]))
+    delta_shapes = jnp.full((K,), a2, dtype=_F64).at[0].set(a1)
+    if init_method == "prior":
+        init_key, key = jax.random.split(key)
+        noise_key, phi_key, delta_key = jax.random.split(init_key, 3)
+        B = jnp.zeros((p, K), dtype=_F64)
+        # A unit-rate Gamma draw g gives precision g / b_sigma.
+        # Work in logs so that scaling takes place before exponentiation.
+        log_g = jax.random.loggamma(noise_key, a_sigma, shape=(p,), dtype=_F64)
+        sigma2 = jnp.exp(jnp.log(jnp.asarray(b_sigma, dtype=_F64)) - log_g)
+        half_nu = jnp.asarray(nu / 2, dtype=_F64)
+        log_g = jax.random.loggamma(phi_key, half_nu, shape=(p, K), dtype=_F64)
+        phi = jnp.exp(log_g - jnp.log(half_nu))
+        log_delta = jax.random.loggamma(delta_key, delta_shapes, dtype=_F64)
+        valid = (
+            jnp.all(jnp.isfinite(sigma2) & (sigma2 > 0))
+            & jnp.all(jnp.isfinite(phi) & (phi > 0))
+            & jnp.all(jnp.isfinite(log_delta))
+        )
+        if not bool(valid):
+            raise FloatingPointError(
+                f"prior initialization produced values outside the range of {X.dtype}; "
+                "check the prior parameters or use a wider working precision"
+            )
+        initialization_info = {"method": init_method, "initial_rank": 0}
+    else:
+        from .._spectral import spectral_seeds
+
+        dtype = np.dtype(np.float32 if _F64 == jnp.float32 else np.float64)
+        B_seed, noise_seed, _, _, initialization_info = spectral_seeds(
+            X, K, seed=init_seed, dtype=dtype, varimax=True,
+        )
+        B = jnp.asarray(B_seed, dtype=_F64)
+        sigma2 = jnp.asarray(noise_seed, dtype=_F64)
+        phi = jnp.ones((p, K), dtype=_F64)
+        log_delta = jnp.log(delta_shapes)
 
     n_keep = (n_iter - burn_in) // thin
 
@@ -615,5 +577,7 @@ def GS_MGP(
         "eta_last": np.asarray(eta_last),
         "D_last": np.asarray(D_last),
         "seed": seed,
+        "initialization_method": init_method,
+        "initialization_info": initialization_info,
         "runtime_sec": runtime,
     }

@@ -47,23 +47,22 @@ class BaseMGP:
         both Gamma(shape, rate=1).  The defaults nu=3, a1=2.1, a2=3.1
         follow Durante (2017) (1 < a1 < a2, so
         E[T_k] = a1 a2^{k-1} increases and shrinkage strengthens with
-        the column index).  Note that the underlying Gibbs driver has
-        its OWN defaults a1=a2=2 (the Bhattacharya-Dunson Section 4.1
-        Ga(2,1) hyperprior means); the estimators always pass a1/a2
-        explicitly, so the effective defaults through this interface
-        are 2.1/3.1 for BOTH algorithms.
+        the column index).  The underlying GS_MGP driver uses the same
+        2.1/3.1 defaults as this estimator interface.
     a_sigma, b_sigma : float
         Hyperparameters of the gamma prior on the noise precisions,
         sigma_j^{-2} ~ Ga(a_sigma, b_sigma); both must be > 0.
-        Paper Section 4.1 defaults: a_sigma = 1, b_sigma = 0.3.
-    center : bool, default True
-        Subtract the column means of X before fitting (the model has
-        zero mean).  The column means are stored in ``x_offset_``.
+        Implementation default: a_sigma = 1, b_sigma = 0.3, matching the
+        paper's Section 4.1 calibration.
+    center : bool, default False
+        Subtract the column means of X before fitting when True (the model
+        has zero mean).  By default the input is used without centering.
+        The column means are stored in ``x_offset_`` (zeros when False).
     standardize : bool, default False
         Divide each column of X by its sample standard deviation after
-        centering and store the scales in ``x_scale_``.  The MGP prior
-        is calibrated for unit-variance columns (``b_sigma=0.3`` and a
-        fixed unit loading scale), so ``standardize=True`` is strongly
+        centering and store the scales in ``x_scale_``.  The reference MGP
+        prior calibration assumes unit-variance columns (``b_sigma=0.3``
+        and a fixed unit loading scale), so ``standardize=True`` is strongly
         recommended for data in arbitrary units.  Fitted quantities are
         then expressed in the standardized coordinate system:
         ``B_orig[j, k] = x_scale_[j] * B_std[j, k]``,
@@ -109,7 +108,7 @@ class BaseMGP:
         a2=3.1,
         a_sigma=1.0,
         b_sigma=0.3,
-        center=True,
+        center=False,
         precision=None,
         standardize=False,
     ):

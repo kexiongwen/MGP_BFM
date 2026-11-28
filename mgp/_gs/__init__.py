@@ -17,8 +17,8 @@ draws as host-side numpy arrays in the working precision.
 
 Public API
 ----------
-GS_MGP        : full Gibbs sampler driver (chunked jax.lax.scan chain)
-Initialization: principal-factor initialization for (B, sigma2)
+GS_MGP        : full Gibbs sampler driver (chunked jax.lax.scan chain),
+               prior initialization by default
 shrinkage    : MGP shrinkage draw given B -- phi [step 4], delta
                [step 5] -> D = 1/sqrt(phi tau); (a1, a2) are fixed
                input hyperparameters (the paper's Step 6 MH update of
@@ -46,12 +46,11 @@ from .eta_sample import eta_sample
 from .Sigma2_sample import sigma2_sample
 from .Shrinkage import delta_sample, phi_sample, prior_scales, shrinkage
 from .B_sample import B_sample
-from .GS_MGP import GS_MGP, Initialization
+from .GS_MGP import GS_MGP
 from .ESS import ess, ess_summary
 
 __all__ = [
     "GS_MGP",
-    "Initialization",
     "shrinkage",
     "phi_sample",
     "delta_sample",

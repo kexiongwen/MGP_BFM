@@ -34,6 +34,18 @@ estimator only and does not permanently change the global one.
 enabled at import and left on: it is required for the float64 regime and
 harmless for float32.
 
+CAVI defaults to ``init_method="spectral_varimax"`` and Gibbs to
+``init_method="prior"``. The prior start sets every Gibbs loading to zero
+and draws residual precisions, local precisions, and column multipliers
+from their Gamma priors using the Gibbs ``seed``. The CAVI default rotates
+the retained spectral directions before ordering columns.
+``init_method="spectral"`` keeps the unrotated CAVI start, and Gibbs
+``init_method="spectral_varimax"`` remains available. Both spectral starts
+use a host-float64 SVD and per-variable residual-noise seeds. Beyond the
+numerical data rank, CAVI initializes the loading means to zero and the
+Gibbs spectral start draws loadings using ``init_seed``. A CAVI warm start
+uses the supplied Gaussian moments.
+
 Standardization: the MGP prior is calibrated for unit-variance columns.
 Estimators accept ``standardize=True`` (scale stored in ``x_scale_``)
 and warn when unstandardized columns deviate strongly from unit scale.

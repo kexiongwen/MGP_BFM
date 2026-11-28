@@ -371,7 +371,8 @@ def shrinkage(
     phi : array-like, shape (p, K)
         Ignored (kept for API compatibility): the returned phi is drawn
         from its exact full conditional given B and the CURRENT tau.
-        GS_MGP carries phi only to expose D_last after the final sweep.
+        GS_MGP uses the incoming phi in the loading update before calling
+        this function and carries the returned phi into the next sweep.
     log_delta : array-like, shape (K,)
         CURRENT log delta state (carried between sweeps).
     a1, a2 : float

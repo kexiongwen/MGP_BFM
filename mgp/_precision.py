@@ -47,7 +47,7 @@ _MODULE_NAMES = (
     "mgp._gs.Sigma2_sample",
     "mgp._gs.Shrinkage",
     "mgp._vi.VI",
-    "mgp._vi.initialization",
+    "mgp._vi.spectral_initialization",
     "mgp._vi.shrinkage",
 )
 

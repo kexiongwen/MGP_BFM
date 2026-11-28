@@ -40,13 +40,13 @@ class GibbsMGP(BaseMGP):
         zero by the increasing shrinkage of the prior).
     nu, a1, a2 : float
         MGP hyperparameters; the defaults nu=3, a1=2.1, a2=3.1 follow
-        Durante (2017) and satisfy the paper's moment conditions (see
-        :class:`mgp.base.BaseMGP` for the note on the Gibbs driver's own
-        a1=a2=2 defaults).
+        Durante (2017), satisfy the paper's moment conditions, and match
+        the underlying GS_MGP driver defaults.
     a_sigma, b_sigma : float
         Hyperparameters of the gamma prior on the noise precisions.
-    center : bool, default True
-        Subtract the column means of X before fitting.
+    center : bool, default False
+        Subtract the column means of X before fitting when True.  By default
+        the input is used without centering; the model itself has zero mean.
     precision : {"float32", "float64"} or None, default None
         Working precision of the fit; None inherits the process-wide
         default (:func:`mgp.get_precision`, initially "float32"), an
@@ -61,6 +61,7 @@ class GibbsMGP(BaseMGP):
         coordinate system (see :class:`mgp.base.BaseMGP`).
     n_iter, burn_in, thin : int
         Total sweeps, discarded initial sweeps, and keep-every-thin.
+        Defaults are 10000, 5000 and 10, retaining 500 draws.
     seed : int or None
         Seed for jax.random.PRNGKey; None draws a random seed.  The same
         seed (on the same backend) reproduces the same chain.
@@ -68,6 +69,15 @@ class GibbsMGP(BaseMGP):
         On a GPU backend, record each compiled chunk as one CUDA graph
         (XLA command buffers); elsewhere a warning is issued and the
         plain runner is used.
+    init_method : {"prior", "spectral_varimax"}, default "prior"
+        ``prior`` starts all loadings at zero and uses ``seed`` to draw
+        the residual precisions, local precisions and column multipliers
+        independently from their configured Gamma priors.
+        ``spectral_varimax`` uses rotated, ordered thin-SVD loadings and
+        per-variable residual-noise seeds.
+    init_seed : nonnegative int, default 2026
+        NumPy seed used only for spectral loading columns beyond the
+        numerical data rank.
     verbose : bool, default True
         Print progress about every 10% of the sweeps.
 
@@ -90,6 +100,8 @@ class GibbsMGP(BaseMGP):
         counterpart under the varimax rotation.
     seed_ : int
         The seed actually used.
+    initialization_method_, initialization_info_ : str, dict
+        Starting method and diagnostics for the fitted chain.
     runtime_sec_ : float
         Wall-clock seconds of the scan loop (excludes AOT compilation).
     B_hat_, sigma2_hat_, Sigma_ : numpy arrays
@@ -173,15 +185,17 @@ class GibbsMGP(BaseMGP):
         a2=3.1,
         a_sigma=1.0,
         b_sigma=0.3,
-        center=True,
+        center=False,
         precision=None,
         standardize=False,
-        n_iter=2000,
-        burn_in=1000,
-        thin=1,
+        n_iter=10000,
+        burn_in=5000,
+        thin=10,
         seed=None,
         graph=False,
         verbose=True,
+        init_method="prior",
+        init_seed=2026,
     ):
         super().__init__(
             K, nu=nu, a1=a1, a2=a2, a_sigma=a_sigma, b_sigma=b_sigma,
@@ -193,6 +207,8 @@ class GibbsMGP(BaseMGP):
         self.seed = seed
         self.graph = graph
         self.verbose = verbose
+        self.init_method = init_method
+        self.init_seed = init_seed
 
     def _fit_arrays(self, Xc):
         # Posterior-moment cache (Sigma_mc_/Sigma_var_/...); a new fit must
@@ -222,6 +238,8 @@ class GibbsMGP(BaseMGP):
                 seed=self.seed,
                 verbose=self.verbose,
                 graph=self.graph,
+                init_method=self.init_method,
+                init_seed=self.init_seed,
             )
         self.raw_output_ = out
         self.B_samples_ = out["B"]
@@ -229,6 +247,8 @@ class GibbsMGP(BaseMGP):
         self.eta_last_ = out["eta_last"]
         self.D_last_ = out["D_last"]
         self.seed_ = out["seed"]
+        self.initialization_method_ = out["initialization_method"]
+        self.initialization_info_ = out["initialization_info"]
         self.runtime_sec_ = out["runtime_sec"]
         self._B_hat = self.B_samples_.mean(axis=0)
         self._sigma2_hat = self.sigma2_samples_.mean(axis=0)

@@ -48,6 +48,8 @@ where
 
 The data are stored in the $n \times p$ matrix $\boldsymbol{X} = (\boldsymbol{x}_1,\ldots,\boldsymbol{x}_n)^{\top} = \{\boldsymbol{x}_i\}$, with $\boldsymbol{X}_{\cdot j}$ the $j$-th column. Throughout, the variables are assumed centered (the model has no intercept) and the data are assumed complete (no missing entries). In practice, the columns of $\boldsymbol{X}$ should also be standardized to unit sample variance: the MGP prior on the loadings has a fixed unit scale and the prior on $\sigma_j^2$ (with $b_\sigma=0.3$) is calibrated for standardized variables.
 
+Implementation note: the package defaults to $b_\sigma=0.3$ and `center=False`. Set `center=True` when the input columns need centering, and use `standardize=True, center=True` when scaling is required.
+
 ### 1.2 Covariance Structure
 
 Conditional on the loadings, the model implies the following covariance matrix for the observations:

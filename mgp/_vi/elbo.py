@@ -55,8 +55,8 @@ This module provides the standalone diagnostic evaluator :func:`elbo`
 (re-factorizes Phi and V at a saved state) and the host-side constant
 :func:`elbo_const`.  The production path assembles the same value from
 the update byproducts; the test-only independent float64 reference
-(the five separate Section 3.3 terms and the general form (3.3.9))
-lives in tests/reference_numpy.py.
+for the five separate Section 3.3 terms at an initialized sweep boundary
+lives in tests/test_spectral_initialization.py.
 """
 
 import math

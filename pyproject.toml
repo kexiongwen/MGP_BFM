@@ -15,7 +15,7 @@ dependencies = ["jax", "numpy"]
 plot = ["matplotlib"]
 ess = ["arviz"]
 rsp = ["optax>=0.2.8"]
-test = ["scipy"]
+test = ["pytest", "scipy"]
 pbmc = [
     "anndata",
     "arviz",
@@ -37,3 +37,7 @@ pbmc = [
 
 [tool.setuptools]
 packages = ["mgp", "mgp._gs", "mgp._vi", "mgp._rsp", "mgp._rsp.core", "mgp._rsp.kernels"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-p no:cacheprovider"

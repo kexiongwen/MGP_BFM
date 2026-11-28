@@ -38,8 +38,9 @@ class CaviMGP(BaseMGP):
         truncation bound).
     a_sigma, b_sigma : float
         Hyperparameters of the noise-variance prior.
-    center : bool, default True
-        Subtract the column means of X before fitting.
+    center : bool, default False
+        Subtract the column means of X before fitting when True.  By default
+        the input is used without centering; the model itself has zero mean.
     precision : {"float32", "float64"} or None, default "float64"
         Working precision of the fit.  CAVI defaults to **double
         precision**: its stopping criterion compares absolute ELBO
@@ -69,17 +70,21 @@ class CaviMGP(BaseMGP):
         on noise.
     max_iter : int, default 1000
         Maximum number of CAVI sweeps.
-    r : int or None, default None
-        Number of leading factors used by the PPCA initialization;
-        defaults to min(K, min(n, p) - 2).  Ignored with
-        ``initial_state``.
-    v0 : float, default 1.0
-        Initial loading covariance scale, V_j = v0 * I_K.  Ignored with
-        ``initial_state``.
+    init_method : {"spectral_varimax", "spectral"}, default "spectral_varimax"
+        Spectral loading means with per-variable residual-noise seeds,
+        loading covariances noise/n, and stable fourth-root second-moment
+        ordering. The default rotates the retained spectral columns before
+        sorting. ``spectral`` leaves those directions unrotated. Both
+        methods initialize loading means beyond the numerical data rank to
+        zero, with positive variances in every column.
+    init_seed : int, default 2026
+        Nonnegative integer accepted for compatibility. Both spectral starts
+        are deterministic for every valid value.
     initial_state : dict or None, default None
-        Warm start with mu (p, K), V (p, K, K), W (n, K), Phi (K, K);
-        optionally beta_delta (K,).  Validated and normalized by the
-        underlying driver.
+        A supplied state takes precedence over spectral initialization and
+        preserves all supplied loading and score means. Provide mu (p, K),
+        V (p, K, K), W (n, K), Phi (K, K), and optionally beta_delta (K,).
+        The driver validates and normalizes the state.
     jit : bool, default True
         Compile the sweep into chunked lax.while_loop runners; False
         runs eagerly for debugging.
@@ -131,6 +136,10 @@ class CaviMGP(BaseMGP):
         Execution environment summary.
     compile_sec_, runtime_sec_ : float
         AOT compilation and sweep-loop wall times.
+    initialization_sec_ : float
+        Initialization time, including initial state validation.
+    initialization_method_, initialization_info_ : str, dict
+        Initialization method (``provided`` for a warm start) and diagnostics.
     B_hat_, sigma2_hat_, Sigma_ : numpy arrays
         Point estimates (see :class:`mgp.base.BaseMGP`); sigma2_hat_ is
         the inverse-gamma posterior mean beta / (alpha_n - 1).  With
@@ -208,13 +217,14 @@ class CaviMGP(BaseMGP):
         a2=3.1,
         a_sigma=1.0,
         b_sigma=0.3,
-        center=True,
+        center=False,
         precision="float64",
         standardize=False,
         tol=None,
         max_iter=1000,
-        r=None,
-        v0=1.0,
+        *,
+        init_method="spectral_varimax",
+        init_seed=2026,
         initial_state=None,
         jit=True,
         chunk_size=50,
@@ -229,8 +239,8 @@ class CaviMGP(BaseMGP):
         )
         self.tol = tol
         self.max_iter = max_iter
-        self.r = r
-        self.v0 = v0
+        self.init_method = init_method
+        self.init_seed = init_seed
         self.initial_state = initial_state
         self.jit = jit
         self.chunk_size = chunk_size
@@ -289,8 +299,8 @@ class CaviMGP(BaseMGP):
                 b_sigma=self.b_sigma,
                 tol=self._effective_tol(),
                 max_iter=self.max_iter,
-                r=self.r,
-                v0=self.v0,
+                init_method=self.init_method,
+                init_seed=self.init_seed,
                 center=False,  # centering is done once by BaseMGP
                 initial_state=self.initial_state,
                 jit=self.jit,
@@ -324,6 +334,9 @@ class CaviMGP(BaseMGP):
         self.device_ = out["device"]
         self.compile_sec_ = out["compile_sec"]
         self.runtime_sec_ = out["runtime_sec"]
+        self.initialization_sec_ = out["initialization_sec"]
+        self.initialization_method_ = out["initialization_method"]
+        self.initialization_info_ = out["initialization_info"]
         self._B_hat = self.mu_
         # posterior mean of IG(alpha_n, beta_j): beta_j / (alpha_n - 1)
         self._sigma2_hat = self.beta_ / (self.alpha_n_ - 1.0)

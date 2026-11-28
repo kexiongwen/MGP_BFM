@@ -68,7 +68,7 @@ from ._state import (
 from .B import log_det_V
 from .elbo import elbo, elbo_const
 from .eta import second_moment
-from .initialization import PPCA, initialization
+from .spectral_initialization import spectral_initialization
 from .shrinkage import (
     initial_rates,
     log_mean_delta,
@@ -77,7 +77,7 @@ from .shrinkage import (
 )
 from .sigma2 import mean_inverse, update_sigma2
 
-__all__ = ["CAVI", "PPCA", "elbo", "elbo_const", "plot_elbo", "initialization"]
+__all__ = ["CAVI", "elbo", "elbo_const", "plot_elbo", "spectral_initialization"]
 
 _F64 = jnp.float64  # package working precision (x64 enabled at import)
 
@@ -98,7 +98,6 @@ def _validate_args(
     b_sigma: float,
     tol: float | None,
     max_iter: int,
-    v0: float,
     chunk_size: int,
     audit_every: int,
 ) -> None:
@@ -122,7 +121,7 @@ def _validate_args(
         raise ValueError(f"K must be an integer >= 1, got {K}")
     for name, val in (
         ("nu", nu), ("a1", a1), ("a2", a2),
-        ("a_sigma", a_sigma), ("b_sigma", b_sigma), ("v0", v0),
+        ("a_sigma", a_sigma), ("b_sigma", b_sigma),
     ):
         if not (math.isfinite(val) and val > 0):
             raise ValueError(f"{name} must be a positive finite number, got {val}")
@@ -316,9 +315,10 @@ def CAVI(
     b_sigma: float = 0.3,
     tol: float | None = 1e-1,
     max_iter: int = 1000,
-    r: int | None = None,
-    v0: float = 1.0,
-    center: bool = True,
+    *,
+    init_method: str = "spectral_varimax",
+    init_seed: int = 2026,
+    center: bool = False,
     initial_state: dict | None = None,
     jit: bool = True,
     chunk_size: int = 50,
@@ -333,8 +333,8 @@ def CAVI(
     Parameters
     ----------
     X : jax.Array, shape (n, p)
-        Data matrix.  The model has zero mean, so columns are centered
-        by default (``center=True``).  Coerced to the working precision
+        Data matrix.  The model has zero mean; set ``center=True`` to
+        subtract column means (disabled by default).  Coerced to the working precision
         (see :mod:`mgp._precision`; :class:`mgp.CaviMGP` defaults to
         float64).
     K : int
@@ -349,7 +349,7 @@ def CAVI(
         the column index).
     a_sigma, b_sigma : float
         Inverse-gamma hyperparameters of the noise variances
-        (paper Section 4.1 defaults: 1 and 0.3).
+        (implementation defaults: 1 and 0.3, matching paper Section 4.1).
     tol : float or None, default 1e-1
         Absolute ELBO (variable part) stopping tolerance.  After each
         complete sweep, stop when abs(Lvar_t - Lvar_prev) < tol, where
@@ -359,19 +359,24 @@ def CAVI(
         near that scale can respond to rounding jitter.
     max_iter : int, default 1000
         Maximum number of CAVI sweeps.
-    r : int or None, default None
-        Number of leading factors used by the PPCA initialization;
-        defaults to min(K, min(n, p) - 2).  Values larger than K are
-        clipped to K.  Ignored with ``initial_state``.
-    v0 : float, default 1.0
-        Initial loading covariance scale, V_j = v0 * I_K.  Ignored
-        with ``initial_state``.
-    center : bool, default True
-        Subtract the column means of X before running.
+    init_method : {"spectral_varimax", "spectral"}, default "spectral_varimax"
+        Spectral loadings with per-variable residual-noise seeds, loading
+        covariances noise/n, and stable fourth-root second-moment ordering.
+        The default rotates the retained spectral columns before sorting.
+        ``spectral`` leaves those directions unrotated. Both methods
+        initialize loading means beyond the numerical data rank to zero,
+        with positive variances in every column.
+    init_seed : int, default 2026
+        Nonnegative integer accepted for compatibility. Both spectral starts
+        are deterministic for every valid value.
+    center : bool, default False
+        Subtract the column means of X before running when True.  By default
+        the input is used without centering.
     initial_state : dict or None, default None
-        Warm start: must contain mu (p, K), V (p, K, K), W (n, K),
-        Phi (K, K); optionally beta_delta (K,) -- positive finite Gamma
-        rates used as the starting point of the sequential delta pass.
+        A supplied state takes precedence over spectral initialization and
+        preserves all supplied loading and score means. Provide mu (p, K),
+        V (p, K, K), W (n, K), Phi (K, K), and optionally beta_delta (K,),
+        the positive finite Gamma rates that seed the sequential delta pass.
         (A beta_omega field is rejected: q(omega)'s optimal update is
         closed-form and never reads its previous rate.)  Validated
         (shape, finiteness, SPD) and normalized into a self-consistent
@@ -446,9 +451,16 @@ def CAVI(
         execution_mode : "while_loop", "command_buffer" or "eager",
         backend, device : execution environment summary,
         compile_sec : AOT compilation wall time (0 in eager mode),
-        runtime_sec : sweep-loop wall time (excludes compilation).
+        runtime_sec : sweep-loop wall time (excludes compilation),
+        initialization_sec : initialization and initial-audit wall time,
+        initialization_method : "spectral", "spectral_varimax" or "provided",
+        initialization_info : numerical-rank, tail and ordering diagnostics.
     """
-    _validate_args(X, K, nu, a1, a2, a_sigma, b_sigma, tol, max_iter, v0,
+    if not isinstance(init_method, str) or init_method not in (
+        "spectral", "spectral_varimax",
+    ):
+        raise ValueError("init_method must be 'spectral' or 'spectral_varimax'")
+    _validate_args(X, K, nu, a1, a2, a_sigma, b_sigma, tol, max_iter,
                    chunk_size, audit_every)
     if tol is None:
         tol = 1e-1
@@ -477,16 +489,19 @@ def CAVI(
     const = elbo_const(n, p, K, nu, a1, a2, a_sigma, b_sigma)
 
     # --- initialization ------------------------------------------------
+    t_initialization = time.perf_counter()
     if initial_state is None:
-        state = initialization(
-            X, K, nu_j, alpha_omega_j, alpha_delta,
-            a_sigma, b_sigma, r=r, v0=v0,
+        state = spectral_initialization(
+            X, K, nu_j, alpha_omega_j, alpha_delta, a_sigma, b_sigma,
+            seed=init_seed, varimax=(init_method == "spectral_varimax"),
         )
+        initialization_method = init_method
     else:
         state = _normalize_warm_start(
             X, initial_state, K, nu_j, alpha_omega_j, alpha_delta,
             a_sigma, b_sigma,
         )
+        initialization_method = "provided"
     if not bool(state["ok"]):
         raise FloatingPointError(
             "initialization produced a numerically invalid state "
@@ -500,6 +515,11 @@ def CAVI(
          "c": state["c"]},
         0,
     )
+    # Host audits synchronize initialized arrays before ending the timer.
+    initialization_sec = time.perf_counter() - t_initialization
+    initialization_info = dict(state.get("initialization_info", {}))
+    initialization_info.setdefault("method", initialization_method)
+    initialization_info.setdefault("precision", str(X.dtype))
 
     carry = _make_carry(state)
     inp = Inputs(
@@ -634,6 +654,9 @@ def CAVI(
         "device": str(jax.devices()[0]),
         "compile_sec": compile_sec,
         "runtime_sec": runtime_sec,
+        "initialization_sec": initialization_sec,
+        "initialization_method": initialization_method,
+        "initialization_info": initialization_info,
     }
 
     if plot:

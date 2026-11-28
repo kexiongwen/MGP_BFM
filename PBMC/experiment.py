@@ -37,13 +37,18 @@ class ModelRun:
 
 
 def subset_prepared(prepared, n_cells, n_genes):
+    """Select a smoke subset with nonzero raw variation in every gene."""
     if not 3 <= n_cells <= prepared.X.shape[0]:
         raise ValueError("n_cells must be in [3, n]")
     if not 3 <= n_genes <= prepared.X.shape[1]:
         raise ValueError("n_genes must be in [3, p]")
+    variable = np.flatnonzero(np.ptp(prepared.X[:n_cells], axis=0) > 0)
+    if variable.size < n_genes:
+        raise ValueError("not enough nonconstant genes for the smoke subset")
+    selected = variable[:n_genes]
     prepared.adata = prepared.adata[:n_cells].copy()
-    prepared.X = np.ascontiguousarray(prepared.X[:n_cells, :n_genes])
-    prepared.hvg_names = prepared.hvg_names[:n_genes]
+    prepared.X = np.ascontiguousarray(prepared.X[:n_cells][:, selected])
+    prepared.hvg_names = prepared.hvg_names[selected]
     return prepared
 
 
@@ -58,6 +63,7 @@ def estimator_kwargs(config):
         "center": False,
         "precision": config.precision,
         "standardize": config.standardize,
+        "init_seed": config.init_seed,
     }
 
 
@@ -87,6 +93,9 @@ def _fit_cavi_diagnostics(estimator, wall_sec):
         "backend": str(estimator.backend_),
         "device": str(estimator.device_),
         "precision": str(estimator.precision_used_),
+        "initialization_method": str(estimator.initialization_method_),
+        "initialization_info": dict(estimator.initialization_info_),
+        "initialization_sec": float(estimator.initialization_sec_),
     }
 
 
@@ -155,6 +164,7 @@ def run_cavi(prepared, config, *, pilot=False, downstream_enabled=True, warm_sta
         jit=True,
         verbose=False,
         initial_state=warm_start,
+        init_method=config.cavi_init_method,
     )
     start = time.perf_counter()
     estimator.fit(prepared.X)
@@ -162,8 +172,10 @@ def run_cavi(prepared, config, *, pilot=False, downstream_enabled=True, warm_sta
     fit = _fit_cavi_diagnostics(estimator, wall_sec)
     fit["start_index"] = 0
     fit["initialization"] = (
-        "external_warm_start" if warm_start is not None else "deterministic_ppca"
+        "external_warm_start" if warm_start is not None
+        else estimator.initialization_method_
     )
+    fit["init_seed"] = None if warm_start is not None else int(config.init_seed)
     fit["seed"] = None
     fit["initial_state_path"] = None
     starts = {
@@ -317,6 +329,10 @@ def save_gibbs_chain_checkpoint(
         eta_last=estimator.eta_last_,
         D_last=estimator.D_last_,
         seed=estimator.seed_,
+        initialization_method=estimator.initialization_method_,
+        initialization_info_json=json.dumps(
+            jsonable(estimator.initialization_info_), sort_keys=True
+        ),
         runtime_sec=estimator.runtime_sec_,
         fit_wall_sec=fit_wall_sec,
         config_json=json.dumps(jsonable(asdict(config)), sort_keys=True),
@@ -335,6 +351,7 @@ def load_gibbs_chain_checkpoint(prepared, config, path):
         seed=config.seed,
         graph=False,
         verbose=False,
+        init_method=config.gibbs_init_method,
     )
     with np.load(path, allow_pickle=False) as z:
         stored_config = json.loads(z["config_json"].item())
@@ -356,6 +373,8 @@ def load_gibbs_chain_checkpoint(prepared, config, path):
         eta_last = z["eta_last"].copy()
         D_last = z["D_last"].copy()
         seed = int(z["seed"])
+        initialization_method = str(z["initialization_method"])
+        initialization_info = json.loads(z["initialization_info_json"].item())
         runtime_sec = float(z["runtime_sec"])
         fit_wall_sec = float(z["fit_wall_sec"])
     n, p = prepared.X.shape
@@ -373,6 +392,8 @@ def load_gibbs_chain_checkpoint(prepared, config, path):
     estimator.eta_last_ = eta_last
     estimator.D_last_ = D_last
     estimator.seed_ = seed
+    estimator.initialization_method_ = initialization_method
+    estimator.initialization_info_ = initialization_info
     estimator.runtime_sec_ = runtime_sec
     estimator.x_offset_ = offset
     estimator.x_scale_ = scale
@@ -382,7 +403,11 @@ def load_gibbs_chain_checkpoint(prepared, config, path):
     estimator._sigma2_hat = sigma2.mean(axis=0)
     estimator._sigma_cache = {}
     estimator.Sigma_draws_used_ = None
-    estimator.raw_output_ = {"D_last": D_last}
+    estimator.raw_output_ = {
+        "D_last": D_last,
+        "initialization_method": initialization_method,
+        "initialization_info": initialization_info,
+    }
     return estimator, fit_wall_sec
 
 
@@ -413,6 +438,7 @@ def run_gibbs(
             seed=config.seed,
             graph=False,
             verbose=True,
+            init_method=config.gibbs_init_method,
         )
         _log_stage(run_id, f"starting {config.n_iter} Gibbs sweeps")
         start = time.perf_counter()
@@ -464,6 +490,9 @@ def run_gibbs(
         "score_wall_sec": float(score_wall_sec),
         "backend": str(jax.default_backend()),
         "precision": str(estimator.precision_used_),
+        "initialization_method": str(estimator.initialization_method_),
+        "initialization_info": dict(estimator.initialization_info_),
+        "init_seed": int(config.init_seed),
         "gamma_mode": "exact",
     }
     sampling = _sampling_diagnostics(
