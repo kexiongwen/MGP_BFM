@@ -146,7 +146,7 @@ sampler.
 
 | Estimator | Default `init_method` | Other supported methods |
 | --- | --- | --- |
-| `CaviMGP` | `"spectral_varimax"` | `"spectral"` |
+| `CaviMGP` | `"spectral_varimax"` | `"spectral"`, `"ppca"` |
 | `GibbsMGP` | `"prior"` | `"spectral_varimax"` |
 
 `GibbsMGP(K=50, seed=2025)` sets all loadings to zero and draws the residual
@@ -155,9 +155,10 @@ precisions (`σ_j⁻²`), local precisions (`φ_jk`), and global multipliers
 (shape, rate). The Gibbs `seed` controls these draws and the subsequent
 sweeps. [MATLAB initialization](https://github.com/david-dunson/sparse_bayesian_infinite_factor_models/blob/3aaef5bc69eff799877fcd1098eea94404470f1f/spfactcovest_mgploadings.m#L48-L63)
 
-The spectral start uses a host-float64 thin SVD after coercion to the working
-precision, retains `min(K, numerical_rank)` directions, and sets loading means
-to `Q_r D_r / sqrt(n)`. Per-variable residual second moments, with a 5% floor,
+The `spectral` and `spectral_varimax` starts use a host-float64 thin SVD
+after coercion to the working precision, retain `min(K, numerical_rank)`
+directions, and set loading means to `Q_r D_r / sqrt(n)`.
+Per-variable residual second moments, with a 5% floor,
 seed the noise. CAVI additionally starts with `V_j = (noise_j / n) I_K` and
 refreshes the MGP shrinkage/noise factors before evaluating its initial ELBO.
 `spectral_varimax` rotates only the retained directions. When `K` exceeds the
@@ -168,11 +169,34 @@ loadings with `np.random.default_rng(init_seed)`, with expected total squared
 loading per row bounded by 1% of the noise seed. Both spectral starts stably
 order the columns by decreasing sums of fourth-root second moments.
 
+The optional CAVI `ppca` start uses the matrix supplied by preprocessing.
+Set `center=True` to fit the zero-mean model to centered observations.
+A host-float64 thin SVD gives the eigenvalues `λ_i` of `X.T @ X / n` in
+descending order. For numerical rank `d` in the working precision, PPCA
+retains `r = min(K, d - 1)` directions, leaving at least one resolved
+direction to estimate the common noise variance. This requires `d >= 2`.
+For rank-one data with nonconstant columns, use `init_method="spectral"`.
+PPCA accepts constant columns when the prepared matrix meets the rank
+requirement.
+
+The PPCA maximum-likelihood noise variance is
+$v = (\lambda_{r+1} + \cdots + \lambda_p)/(p-r)$.
+The denominator counts all discarded feature dimensions,
+including zero eigenvalues when `p > n`. Along each of the first `r`
+eigenvectors the loading mean has magnitude `sqrt(max(λ_i - v, 0))`.
+These columns keep principal-component order. Surplus columns start with
+exactly zero loading means, and every loading row starts with covariance
+`(v / n) I_K`. The first score update uses precision `1 / v`. CAVI then
+updates its feature-specific noise factors and MGP shrinkage for the
+initial ELBO. The scalar seed is recorded in
+`initialization_info_["ppca_noise_variance"]`.
+
 ```python
 vi = CaviMGP(K=50).fit(X)
 gs = GibbsMGP(K=50, seed=2025).fit(X)
 
 vi_spectral = CaviMGP(K=50, init_method="spectral").fit(X)
+vi_ppca = CaviMGP(K=50, init_method="ppca", center=True).fit(X)
 gs_spectral = GibbsMGP(
     K=50, init_method="spectral_varimax", init_seed=2026, seed=2025,
 ).fit(X)
@@ -183,20 +207,19 @@ vi.initialization_info_     # numerical rank, tail columns, permutation, ...
 vi.initialization_sec_
 ```
 
-The CAVI `init_seed` argument is accepted for compatibility. Both CAVI
-spectral starts are deterministic. Passing `initial_state` uses the supplied
+The CAVI `init_seed` argument is accepted for compatibility. All three CAVI
+starts are deterministic. Passing `initial_state` uses the supplied
 loading and score moments, including any nonzero means in surplus columns,
-and records `initialization_method_ == "provided"`. Spectral initialization
-requires `n >= 2` and nonconstant columns in the working precision.
+and records `initialization_method_ == "provided"`. The `spectral` and
+`spectral_varimax` methods require `n >= 2` and nonconstant columns in the
+working precision.
 
-**Migration:** CAVI's PPCA initializer and its `r` / `v0` parameters have been
-removed, as has the previous Gibbs principal-factor initialization. `CaviMGP`
-and `CAVI` now default to `init_method="spectral_varimax"`; pass
-`init_method="spectral"` to keep the unrotated spectral start. `GibbsMGP`
-and `GS_MGP` now default to `init_method="prior"`; pass
-`init_method="spectral_varimax"` to keep the previous Gibbs spectral start.
-Existing fitted results and experiment checkpoints are not silently
-reinterpreted.
+**Migration.** Use `init_method="ppca"` in `CaviMGP` or the low-level
+`CAVI` function to request PPCA. Omit the historical `r` and `v0`
+arguments. The initializer derives its rank and loading covariance from the
+prepared data as described above. Both CAVI entry points default to
+`"spectral_varimax"`. The Gibbs entry points, `GibbsMGP` and `GS_MGP`,
+default to `"prior"` and also accept `"spectral_varimax"`.
 
 ## Standardization
 

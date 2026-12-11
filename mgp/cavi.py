@@ -70,18 +70,26 @@ class CaviMGP(BaseMGP):
         on noise.
     max_iter : int, default 1000
         Maximum number of CAVI sweeps.
-    init_method : {"spectral_varimax", "spectral"}, default "spectral_varimax"
-        Spectral loading means with per-variable residual-noise seeds,
+    init_method : {"spectral_varimax", "spectral", "ppca"}, default "spectral_varimax"
+        The two spectral starts use per-variable residual-noise seeds,
         loading covariances noise/n, and stable fourth-root second-moment
-        ordering. The default rotates the retained spectral columns before
-        sorting. ``spectral`` leaves those directions unrotated. Both
-        methods initialize loading means beyond the numerical data rank to
-        zero, with positive variances in every column.
+        ordering. The default rotates the retained directions before sorting.
+        ``spectral`` keeps the unrotated directions. Both require nonconstant
+        columns and initialize loading means beyond the numerical rank to zero.
+
+        ``ppca`` uses the prepared X and requires numerical rank d >= 2.
+        It accepts constant columns if this rank condition holds. It retains
+        r = min(K, d - 1) principal directions of X.T @ X / n. The scalar
+        noise variance v is the sum of discarded eigenvalues divided by p - r.
+        The leading loading means follow principal-component order with scales
+        sqrt(max(eigenvalue - v, 0)). Surplus means start at zero and all
+        rows have initial covariance (v/n) I_K. The first score update uses
+        precision 1/v. Subsequent noise updates are feature-specific.
     init_seed : int, default 2026
-        Nonnegative integer accepted for compatibility. Both spectral starts
-        are deterministic for every valid value.
+        Nonnegative integer accepted for compatibility with the spectral starts.
+        PPCA ignores this argument.
     initial_state : dict or None, default None
-        A supplied state takes precedence over spectral initialization and
+        A supplied state takes precedence over the built-in initializer and
         preserves all supplied loading and score means. Provide mu (p, K),
         V (p, K, K), W (n, K), Phi (K, K), and optionally beta_delta (K,).
         The driver validates and normalizes the state.
@@ -140,6 +148,9 @@ class CaviMGP(BaseMGP):
         Initialization time, including initial state validation.
     initialization_method_, initialization_info_ : str, dict
         Initialization method (``provided`` for a warm start) and diagnostics.
+        For PPCA, ``initial_rank`` counts retained directions. A retained
+        direction whose eigenvalue equals the noise variance has zero loading
+        mean. ``ppca_noise_variance`` records the initial common noise variance.
     B_hat_, sigma2_hat_, Sigma_ : numpy arrays
         Point estimates (see :class:`mgp.base.BaseMGP`); sigma2_hat_ is
         the inverse-gamma posterior mean beta / (alpha_n - 1).  With

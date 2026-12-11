@@ -40,4 +40,5 @@ packages = ["mgp", "mgp._gs", "mgp._vi", "mgp._rsp", "mgp._rsp.core", "mgp._rsp.
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 addopts = "-p no:cacheprovider"

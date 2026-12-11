@@ -10,10 +10,9 @@ All modules compute in the package working precision: float32 as the
 process-wide default, switchable with :func:`mgp.set_precision`; the
 :class:`mgp.CaviMGP` estimator defaults to float64 and applies it for the
 duration of ``fit``.  JAX's x64 mode is enabled at the top-level import.
-The sweep is deterministic after initialization.  Spectral initialization
-uses host float64 SVD/seed statistics and a local fixed seed only when
-columns beyond the numerical data rank are required.  All MGP-specific
-work lives in shrinkage.py and the ELBO's shrinkage block.
+The spectral, spectral-varimax and PPCA starts use a host float64 SVD.
+Each initializes surplus loading means to zero and uses deterministic
+variational updates.
 
 Public API
 ----------

@@ -68,7 +68,7 @@ from ._state import (
 from .B import log_det_V
 from .elbo import elbo, elbo_const
 from .eta import second_moment
-from .spectral_initialization import spectral_initialization
+from .spectral_initialization import initialize_cavi, spectral_initialization
 from .shrinkage import (
     initial_rates,
     log_mean_delta,
@@ -359,21 +359,27 @@ def CAVI(
         near that scale can respond to rounding jitter.
     max_iter : int, default 1000
         Maximum number of CAVI sweeps.
-    init_method : {"spectral_varimax", "spectral"}, default "spectral_varimax"
+    init_method : {"spectral_varimax", "spectral", "ppca"}, default "spectral_varimax"
         Spectral loadings with per-variable residual-noise seeds, loading
         covariances noise/n, and stable fourth-root second-moment ordering.
         The default rotates the retained spectral columns before sorting.
         ``spectral`` leaves those directions unrotated. Both methods
         initialize loading means beyond the numerical data rank to zero,
         with positive variances in every column.
+        ``ppca`` fits ML probabilistic PCA to the prepared data. For
+        numerical rank d >= 2 it keeps r = min(K, d - 1) principal
+        directions and uses the mean of all p - r discarded eigenvalues
+        of X.T @ X / n as the common noise seed. Remaining loading
+        means start at zero. Each loading row starts with covariance
+        (noise / n) I_K before the MGP score, shrinkage and noise updates.
     init_seed : int, default 2026
         Nonnegative integer accepted for compatibility. Both spectral starts
-        are deterministic for every valid value.
+        are deterministic for every valid value. PPCA ignores this argument.
     center : bool, default False
         Subtract the column means of X before running when True.  By default
         the input is used without centering.
     initial_state : dict or None, default None
-        A supplied state takes precedence over spectral initialization and
+        A supplied state takes precedence over the cold start and
         preserves all supplied loading and score means. Provide mu (p, K),
         V (p, K, K), W (n, K), Phi (K, K), and optionally beta_delta (K,),
         the positive finite Gamma rates that seed the sequential delta pass.
@@ -453,13 +459,14 @@ def CAVI(
         compile_sec : AOT compilation wall time (0 in eager mode),
         runtime_sec : sweep-loop wall time (excludes compilation),
         initialization_sec : initialization and initial-audit wall time,
-        initialization_method : "spectral", "spectral_varimax" or "provided",
-        initialization_info : numerical-rank, tail and ordering diagnostics.
+        initialization_method : "spectral", "spectral_varimax", "ppca" or "provided",
+        initialization_info : method-specific diagnostics, including the
+            numerical rank, retained rank and common noise variance for PPCA.
     """
     if not isinstance(init_method, str) or init_method not in (
-        "spectral", "spectral_varimax",
+        "spectral", "spectral_varimax", "ppca",
     ):
-        raise ValueError("init_method must be 'spectral' or 'spectral_varimax'")
+        raise ValueError("init_method must be 'spectral', 'spectral_varimax' or 'ppca'")
     _validate_args(X, K, nu, a1, a2, a_sigma, b_sigma, tol, max_iter,
                    chunk_size, audit_every)
     if tol is None:
@@ -491,9 +498,9 @@ def CAVI(
     # --- initialization ------------------------------------------------
     t_initialization = time.perf_counter()
     if initial_state is None:
-        state = spectral_initialization(
+        state = initialize_cavi(
             X, K, nu_j, alpha_omega_j, alpha_delta, a_sigma, b_sigma,
-            seed=init_seed, varimax=(init_method == "spectral_varimax"),
+            method=init_method, seed=init_seed,
         )
         initialization_method = init_method
     else:

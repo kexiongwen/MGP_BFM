@@ -1,16 +1,16 @@
 """Spectral initialization with noise-scaled variational covariances.
 
 The SVD and seed statistics are computed on the host in float64; the
-returned variational state uses the package working precision.  Only the
-loading/noise seeds and column-ordering rule come from LH_BFM: every
-variational update and the initial ELBO below are those of the MGP model.
+returned variational state uses the package working precision. The LH_BFM
+spectral starts and the ML PPCA start supply different loading and noise
+seeds to the same MGP variational updates and initial ELBO.
 """
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
-from .._spectral import _positive_floating, spectral_seeds
+from .._spectral import _positive_floating, ppca_seeds, spectral_seeds
 from .B import log_det_V
 from .eta import update_eta
 from .shrinkage import initial_rates, update_shrinkage
@@ -41,6 +41,18 @@ def spectral_initialization(
     with zero means and the same per-variable variances as the retained
     columns. ``initial_state`` handling remains in the CAVI driver.
     """
+    if not isinstance(varimax, (bool, np.bool_)):
+        raise ValueError(f"varimax must be a boolean, got {varimax!r}")
+    return initialize_cavi(
+        X, K, nu, alpha_omega, alpha_delta, a_sigma, b_sigma,
+        method="spectral_varimax" if varimax else "spectral", seed=seed,
+    )
+
+
+def initialize_cavi(
+    X, K, nu, alpha_omega, alpha_delta, a_sigma, b_sigma, *, method, seed,
+) -> dict:
+    """Build the cold-start state for the method selected by the CAVI driver."""
     dtype = np.dtype(_F64)
     scalars = {}
     for name, value in (
@@ -62,9 +74,14 @@ def spectral_initialization(
     a_sigma_seed = _positive_floating(a_sigma, "a_sigma", dtype)
     b_sigma_seed = _positive_floating(b_sigma, "b_sigma", dtype)
 
-    mu_seed, _, variance_seed, precision_seed, diagnostics = spectral_seeds(
-        X, K, seed=seed, dtype=dtype, varimax=varimax, zero_tail=True,
-    )
+    if method == "ppca":
+        seeds = ppca_seeds(X, K, dtype=dtype)
+    else:
+        seeds = spectral_seeds(
+            X, K, seed=seed, dtype=dtype, varimax=(method == "spectral_varimax"),
+            zero_tail=True,
+        )
+    mu_seed, _, variance_seed, precision_seed, diagnostics = seeds
     alpha_omega = np.asarray(alpha_omega)
     if alpha_omega.shape != ():
         raise ValueError(f"alpha_omega must be a scalar, got {alpha_omega.shape}")
@@ -110,7 +127,7 @@ def spectral_initialization(
            if name != "ok" and not np.isfinite(np.asarray(value)).all()]
     if bad:
         raise FloatingPointError(
-            "spectral initialization produced non-finite "
+            f"{method} initialization produced non-finite "
             f"{', '.join(bad)}; rescale the data or hyperparameters"
         )
     state["initialization_info"] = diagnostics
