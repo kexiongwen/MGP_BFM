@@ -69,15 +69,21 @@ class GibbsMGP(BaseMGP):
         On a GPU backend, record each compiled chunk as one CUDA graph
         (XLA command buffers); elsewhere a warning is issued and the
         plain runner is used.
-    init_method : {"prior", "spectral_varimax"}, default "prior"
+    init_method : {"prior", "spectral_varimax", "ppca"}, default "prior"
         ``prior`` starts all loadings at zero and uses ``seed`` to draw
         the residual precisions, local precisions and column multipliers
         independently from their configured Gamma priors.
         ``spectral_varimax`` uses rotated, ordered thin-SVD loadings and
         per-variable residual-noise seeds.
+        ``ppca`` takes the prepared data at numerical rank d >= 2, retains
+        min(K, d - 1) principal directions, and starts all residual
+        variances at the PPCA estimate v. Surplus loadings start at zero.
+        Each column precision is 1 / (mean_j B_jh^2 + v/n). The Gibbs
+        ``seed`` controls the conditional draw of phi and the subsequent
+        sweeps, starting with eta given the PPCA loadings and noise.
     init_seed : nonnegative int, default 2026
         NumPy seed used only for spectral loading columns beyond the
-        numerical data rank.
+        numerical data rank. Ignored by the prior and PPCA starts.
     verbose : bool, default True
         Print progress about every 10% of the sweeps.
 
@@ -102,6 +108,8 @@ class GibbsMGP(BaseMGP):
         The seed actually used.
     initialization_method_, initialization_info_ : str, dict
         Starting method and diagnostics for the fitted chain.
+        PPCA reports the numerical rank, retained rank and initial
+        common noise variance (``ppca_noise_variance``).
     runtime_sec_ : float
         Wall-clock seconds of the scan loop (excludes AOT compilation).
     B_hat_, sigma2_hat_, Sigma_ : numpy arrays

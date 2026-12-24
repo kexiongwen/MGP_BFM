@@ -95,7 +95,7 @@ import numpy as np
 
 from .B_sample import B_sample
 from .eta_sample import eta_sample
-from .Shrinkage import prior_scales, shrinkage
+from .Shrinkage import phi_sample, prior_scales, shrinkage
 from .Sigma2_sample import sigma2_sample
 
 __all__ = ["GS_MGP"]
@@ -258,6 +258,28 @@ def _audit_host(arrs: tuple[np.ndarray, ...], upto: int,
         )
 
 
+def _ppca_initial_state(phi_key, X, K, nu):
+    """Seed the chain from PPCA and draw phi conditional on B and tau."""
+    from .._spectral import ppca_seeds
+
+    B0, noise, _, _, info = ppca_seeds(X, K, dtype=np.dtype(_F64))
+    n, p = X.shape
+    # 1/tau_h = ||B0[:, h]||^2 / p + v/n. Compute its square root
+    # in host float64 without squaring large loadings. Even an all-zero
+    # column has finite precision n/v. The sampler carries log increments.
+    rms = np.hypot.reduce(B0, axis=0, dtype=np.float64) / np.sqrt(p)
+    log_tau = -2.0 * np.log(np.hypot(rms, np.sqrt(float(noise[0]) / n)))
+    log_delta = jnp.asarray(np.diff(log_tau, prepend=0.0), dtype=_F64)
+    B = jnp.asarray(B0, dtype=_F64)
+    sigma2 = jnp.asarray(noise, dtype=_F64)
+    # Use the same cumulative precision that prior_scales will reconstruct.
+    phi = phi_sample(phi_key, B, jnp.cumsum(log_delta), nu)
+    valid = jnp.all(jnp.isfinite(log_delta)) & jnp.all(jnp.isfinite(phi) & (phi > 0))
+    if not bool(valid):
+        raise FloatingPointError("invalid PPCA shrinkage state; check data and nu")
+    return (B, sigma2, phi, log_delta), info
+
+
 def GS_MGP(
     X: jax.Array,
     K: int,
@@ -339,15 +361,19 @@ def GS_MGP(
         fixed seed still reproduces the chain.  Requires a GPU backend;
         on CPU/TPU a RuntimeWarning is issued and the run proceeds with
         the plain runners.
-    init_method : {"prior", "spectral_varimax"}, default "prior"
+    init_method : {"prior", "spectral_varimax", "ppca"}, default "prior"
         The prior start sets all loadings to zero and independently draws
         residual precisions, local precisions and column multipliers from
         their configured priors using ``seed``.  The spectral start
         rotates and orders thin-SVD loadings and uses a residual variance
-        seed per variable.
+        seed per variable. The PPCA start requires numerical rank >= 2.
+        It uses principal-axis loadings B and a common noise variance v,
+        sets tau_h = 1 / (mean_j B_jh^2 + v/n), and uses ``seed`` to
+        draw phi conditional on B and tau. The first sweep draws eta
+        conditional on X, B and v before updating B.
     init_seed : nonnegative int, default 2026
         NumPy seed used only for spectral loading columns beyond the
-        numerical data rank.
+        numerical data rank. Ignored by the prior and PPCA starts.
 
     Returns
     -------
@@ -375,9 +401,9 @@ def GS_MGP(
     the host -- use thinning for very large p.
     """
     if not isinstance(init_method, str) or init_method not in (
-        "spectral_varimax", "prior",
+        "spectral_varimax", "prior", "ppca",
     ):
-        raise ValueError("init_method must be 'spectral_varimax' or 'prior'")
+        raise ValueError("init_method must be 'prior', 'spectral_varimax' or 'ppca'")
     if seed is None:
         seed = int.from_bytes(os.urandom(4), "little")
     key = jax.random.PRNGKey(seed)
@@ -461,6 +487,11 @@ def GS_MGP(
                 "check the prior parameters or use a wider working precision"
             )
         initialization_info = {"method": init_method, "initial_rank": 0}
+    elif init_method == "ppca":
+        phi_key, key = jax.random.split(key)
+        (B, sigma2, phi, log_delta), initialization_info = _ppca_initial_state(
+            phi_key, X, K, nu,
+        )
     else:
         from .._spectral import spectral_seeds
 

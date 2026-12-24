@@ -1,7 +1,10 @@
+import jax
 import numpy as np
 import pytest
 
-from mgp import CaviMGP, GibbsMGP
+from mgp import CaviMGP, GibbsMGP, set_precision
+from mgp._gs import GS_MGP
+from mgp._gs.GS_MGP import _ppca_initial_state
 from mgp._spectral import ppca_seeds
 from mgp._vi import CAVI
 
@@ -121,8 +124,77 @@ def test_provided_state_bypasses_ppca_rank_requirement():
     assert np.isfinite(model.elbo_).all()
 
 
-def test_ppca_is_opt_in_for_cavi_only():
+def test_ppca_is_opt_in():
     assert CaviMGP(K=2).init_method == "spectral_varimax"
     assert GibbsMGP(K=2).init_method == "prior"
     with pytest.raises(ValueError, match="init_method"):
-        GibbsMGP(K=2, init_method="ppca", n_iter=2, burn_in=1, thin=1).fit(np.eye(3))
+        GibbsMGP(K=2, init_method="spectral", n_iter=2, burn_in=1, thin=1).fit(np.eye(3))
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_gibbs_ppca_initial_shrinkage_and_first_sweep(dtype):
+    # Rank three, two retained directions, three zero loading columns.
+    # n != p distinguishes the two denominators in the moment match.
+    X = np.pad(np.diag([8., 4., 2., 0.]), ((0, 0), (0, 2))).astype(dtype)
+    n, p = X.shape
+    K, nu, seed = 5, 5.0, 17
+    v = 1 / (p - 2)
+    energies = np.array([16 - v, 4 - v, 0, 0, 0])
+    tau = 1 / (energies / p + v / n)
+    delta = tau / np.r_[1., tau[:-1]]
+    phi_key, chain_key = jax.random.split(jax.random.PRNGKey(seed))
+    previous = set_precision(np.dtype(dtype).name)
+    try:
+        state, info = _ppca_initial_state(phi_key, X, K, nu)
+        fit = GS_MGP(X, K, nu=nu, n_iter=1, burn_in=0, thin=1,
+                     init_method="ppca", seed=seed, verbose=False)
+    finally:
+        set_precision(previous)
+
+    assert fit["initialization_method"] == "ppca"
+    assert fit["initialization_info"] == info
+    assert info["initial_rank"] == 2 and info["tail_columns"] == 3
+    assert info["ppca_noise_variance"] == pytest.approx(v)
+    assert all(a.dtype == dtype for a in state)
+    B, sigma2, phi, log_delta = (np.asarray(a, dtype=np.float64) for a in state)
+    tol = 5e-6 if dtype == np.float32 else 1e-12
+    np.testing.assert_allclose(sigma2, v, rtol=tol)
+    np.testing.assert_allclose(B.T @ B, np.diag(energies), atol=tol)
+    np.testing.assert_allclose(np.exp(log_delta), delta, rtol=tol)
+    np.testing.assert_array_equal(log_delta[3:], 0)
+    unit_gamma = jax.random.gamma(phi_key, (nu + 1) / 2, shape=B.shape, dtype=dtype)
+    expected_phi = 2 * np.asarray(unit_gamma) / (nu + B**2 * tau)
+    np.testing.assert_allclose(phi, expected_phi, rtol=tol)
+
+    # Reconstruct the first score and loading draws in original coordinates.
+    # There must be no extra eta or delta update before this sweep.
+    first_key = jax.random.split(chain_key, 2)[0]
+    eta_key, _, _, B_key = jax.random.split(first_key, 4)
+    z_eta = np.asarray(jax.random.normal(eta_key, (K, n), dtype=dtype))
+    P = np.eye(K) + B.T @ B / v
+    eta = (np.linalg.solve(P, B.T @ X.T / v)
+           + np.linalg.solve(np.linalg.cholesky(P).T, z_eta))
+    z_B = np.asarray(jax.random.normal(B_key, (p, K), dtype=dtype))
+    expected_B = np.empty_like(B)
+    for j in range(p):
+        P = eta @ eta.T / v + np.diag(expected_phi[j] * tau)
+        expected_B[j] = (np.linalg.solve(P, eta @ X[:, j] / v)
+                         + np.linalg.solve(np.linalg.cholesky(P).T, z_B[j]))
+    np.testing.assert_allclose(fit["B"][0], expected_B, atol=tol, rtol=tol)
+    assert np.any(fit["B"][0, :, 2:] != 0)
+
+
+def test_gibbs_ppca_preprocessing_and_rank_check():
+    X = np.random.default_rng(45).normal(size=(7, 5)) + np.arange(5)
+    Z = (X - X.mean(0)) / X.std(0, ddof=1)
+    spectrum = np.linalg.eigvalsh(Z.T @ Z / len(X))
+    opts = dict(K=3, init_method="ppca", precision="float64", center=True,
+                standardize=True, n_iter=9, burn_in=2, thin=2, seed=7, verbose=False)
+    model = GibbsMGP(**opts).fit(X)
+    assert model.initialization_info_["ppca_noise_variance"] == pytest.approx(
+        spectrum[:2].mean()
+    )
+    other = GibbsMGP(**opts, init_seed=91).fit(X)
+    np.testing.assert_array_equal(model.B_samples_, other.B_samples_)
+    with pytest.raises(ValueError, match="numerical rank >= 2"):
+        model.fit(np.ones_like(X))

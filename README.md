@@ -147,7 +147,7 @@ sampler.
 | Estimator | Default `init_method` | Other supported methods |
 | --- | --- | --- |
 | `CaviMGP` | `"spectral_varimax"` | `"spectral"`, `"ppca"` |
-| `GibbsMGP` | `"prior"` | `"spectral_varimax"` |
+| `GibbsMGP` | `"prior"` | `"spectral_varimax"`, `"ppca"` |
 
 **Gibbs reproducibility.** The Gaussian updates add standard normal noise
 between triangular solves. The sampler draws the unit-rate Gamma variates
@@ -178,13 +178,14 @@ loadings with `np.random.default_rng(init_seed)`, with expected total squared
 loading per row bounded by 1% of the noise seed. Both spectral starts stably
 order the columns by decreasing sums of fourth-root second moments.
 
-The optional CAVI `ppca` start uses the matrix supplied by preprocessing.
+Both estimators support `init_method="ppca"` on the preprocessed matrix.
 Set `center=True` to fit the zero-mean model to centered observations.
 A host-float64 thin SVD gives the eigenvalues `λ_i` of `X.T @ X / n` in
 descending order. For numerical rank `d` in the working precision, PPCA
 retains `r = min(K, d - 1)` directions, leaving at least one resolved
 direction to estimate the common noise variance. This requires `d >= 2`.
-For rank-one data with nonconstant columns, use `init_method="spectral"`.
+For rank-one data with nonconstant columns, both estimators support
+`init_method="spectral_varimax"`.
 PPCA accepts constant columns when the prepared matrix meets the rank
 requirement.
 
@@ -192,13 +193,30 @@ The PPCA maximum-likelihood noise variance is
 $v = (\lambda_{r+1} + \cdots + \lambda_p)/(p-r)$.
 The denominator counts all discarded feature dimensions,
 including zero eigenvalues when `p > n`. Along each of the first `r`
-eigenvectors the loading mean has magnitude `sqrt(max(λ_i - v, 0))`.
-These columns keep principal-component order. Surplus columns start with
-exactly zero loading means, and every loading row starts with covariance
-`(v / n) I_K`. The first score update uses precision `1 / v`. CAVI then
-updates its feature-specific noise factors and MGP shrinkage for the
-initial ELBO. The scalar seed is recorded in
+eigenvectors the initial loading column has magnitude `sqrt(max(λ_i - v, 0))`.
+These columns keep principal-component order. Surplus columns start at
+zero. Both estimators record the common noise variance in
 `initialization_info_["ppca_noise_variance"]`.
+
+For Gibbs, let $B_0$ be these PPCA loadings. All initial residual variances
+equal $v$. The initial column precision is the reciprocal of the mean
+squared loading plus a variance adjustment of $v/n$ in the denominator.
+
+$$
+\tau_h^{(0)} = \left(\frac{\lVert B_{0,\cdot h}\rVert_2^2}{p} + \frac{v}{n}\right)^{-1},
+\qquad \delta_h^{(0)} = \frac{\tau_h^{(0)}}{\tau_{h-1}^{(0)}},
+\qquad \tau_0^{(0)} = 1.
+$$
+
+Thus a zero column starts with finite precision $n/v$. Gibbs uses `seed`
+to draw the local precisions independently with Gamma shape $(\nu+1)/2$
+and rate $(\nu+\tau_h^{(0)} B_{0,jh}^2)/2$. The first regular sweep draws
+the scores conditional on $X$, $B_0$ and $v$, then updates all loading
+columns before refreshing the shrinkage parameters. PPCA ignores `init_seed`.
+
+For CAVI, every loading row starts with covariance `(v / n) I_K`. The first
+score update uses precision `1 / v`. CAVI then updates the MGP shrinkage and
+feature-specific noise factors for the initial ELBO.
 
 ```python
 vi = CaviMGP(K=50).fit(X)
@@ -206,6 +224,7 @@ gs = GibbsMGP(K=50, seed=2025).fit(X)
 
 vi_spectral = CaviMGP(K=50, init_method="spectral").fit(X)
 vi_ppca = CaviMGP(K=50, init_method="ppca", center=True).fit(X)
+gs_ppca = GibbsMGP(K=50, init_method="ppca", center=True, seed=2025).fit(X)
 gs_spectral = GibbsMGP(
     K=50, init_method="spectral_varimax", init_seed=2026, seed=2025,
 ).fit(X)
@@ -228,7 +247,7 @@ working precision.
 arguments. The initializer derives its rank and loading covariance from the
 prepared data as described above. Both CAVI entry points default to
 `"spectral_varimax"`. The Gibbs entry points, `GibbsMGP` and `GS_MGP`,
-default to `"prior"` and also accept `"spectral_varimax"`.
+default to `"prior"` and also accept `"spectral_varimax"` and `"ppca"`.
 
 ## Standardization
 

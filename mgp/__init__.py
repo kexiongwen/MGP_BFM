@@ -45,9 +45,11 @@ use a host-float64 SVD and per-variable residual-noise seeds. Beyond the
 numerical data rank, CAVI initializes the loading means to zero and the
 Gibbs spectral start draws loadings using ``init_seed``. A CAVI warm start
 uses the supplied Gaussian moments. For a probabilistic PCA start, pass
-``init_method="ppca"`` to :class:`CaviMGP`. It takes the prepared data
-at numerical rank d >= 2, seeds up to d - 1 principal directions, and
+``init_method="ppca"`` to :class:`CaviMGP` or :class:`GibbsMGP`. It takes
+the prepared data at numerical rank d >= 2, seeds up to d - 1 directions, and
 uses a common residual variance for the first factor-score update.
+Gibbs matches the initial column precisions to the PPCA loading energies
+and draws the local precisions from their conditional posterior.
 
 Standardization: the MGP prior is calibrated for unit-variance columns.
 Estimators accept ``standardize=True`` (scale stored in ``x_scale_``)

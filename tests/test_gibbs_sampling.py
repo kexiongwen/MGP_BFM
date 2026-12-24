@@ -9,6 +9,8 @@ from mgp import GibbsMGP, get_precision
 @pytest.mark.parametrize("precision, init_method", [
     ("float32", "prior"),
     ("float64", "spectral_varimax"),
+    ("float32", "ppca"),
+    ("float64", "ppca"),
 ])
 def test_gibbs_reproducibility(precision, init_method):
     X = np.random.default_rng(11).normal(size=(7, 5))

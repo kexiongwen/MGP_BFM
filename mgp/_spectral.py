@@ -196,7 +196,7 @@ def ppca_seeds(X, K, *, dtype):
     if numerical_rank < 2:
         raise ValueError(
             f"PPCA initialization requires numerical rank >= 2; got {numerical_rank} "
-            f"in {dtype.name}. Check the data or use init_method='spectral' "
+            f"in {dtype.name}. Check the data or use init_method='spectral_varimax' "
             "when the data have a resolved direction and nonconstant columns."
         )
     r = min(K, numerical_rank - 1)
