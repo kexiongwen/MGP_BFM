@@ -184,14 +184,8 @@ def _run_keep_impl(state, keys, X, nu, a1, a2, a_sigma, b_sigma, thin):
 
 
 # XLA:GPU command-buffer (CUDA graph) capture of the whole scan While
-# loop: with CONDITIONAL+WHILE enabled, the entire chunk executable is
-# recorded as ONE CUDA graph on first execution and replayed afterwards,
-# removing all per-kernel launch overhead between sweeps.  Every op in
-# the sweep body (GPU RNG, cuBLAS/cuSOLVER custom calls, the
-# associative_scan logaddexp reduction) is capturable, and the draws
-# are bitwise-reproducible for a fixed seed.  Passed per-compile so
-# graph mode is a per-call choice (no XLA_FLAGS needed before importing
-# jax).
+# loop.  Enable capture of the nested shrinkage scans as well as the
+# Gaussian solves.  Compiler options are local to each compiled runner.
 _GRAPH_COMPILER_OPTIONS = {
     "xla_gpu_enable_command_buffer":
         "FUSION,CUBLAS,CUBLASLT,CUDNN,CUSTOM_CALL,CONDITIONAL,WHILE",

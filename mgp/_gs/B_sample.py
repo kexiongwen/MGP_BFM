@@ -13,12 +13,9 @@ full conditional
     Lam_j = eta eta^T / sigma_j^2 + D_j^{-1},   D_j^{-1} = diag(phi_j1 tau_1, ..., phi_jK tau_K),
     b_j   = eta X_{.j} / sigma_j^2.
 
-The multiplicative gamma process prior enters ONLY through the diagonal
-prior precision D_j^{-1}; writing w_jk = 1/sqrt(phi_jk tau_k) for the
-prior standard deviation of B_jk (so D_j^{-1} = diag(w_j)^{-2}), this
-step is mathematically identical to the loading step under any
-global-local normal prior, and the whitened perturb-and-solve scheme
-below is the one shared with the whole pipeline.
+The multiplicative gamma process prior enters through the diagonal
+prior precision D_j^{-1}.  Write w_jk = 1/sqrt(phi_jk tau_k) for the
+prior standard deviation of B_jk and W_j = diag(w_j), so D_j = W_j^2.
 
 Conventions (shared with the whole pipeline):
     eta    : (K, n) latent factor matrix, column i is eta_i (as returned
@@ -32,56 +29,34 @@ Conventions (shared with the whole pipeline):
              Sigma2_sample.py.
     return : (p, K) matrix, row j is the drawn B_j.
 
-Sampling scheme: whitened perturb-and-solve, batched over all p rows
-(no Python loop).  Write W_j = diag(w_j) and G = eta eta^T.  G is formed
-ONCE (O(n K^2)) and shared by all rows: the whitened system
+The draw uses the whitened coordinates B_j = W_j gamma_j.  Compute
+G = eta eta^T and H = eta X once for all rows.  Each row has precision
+and right-hand side in these coordinates given by
 
-    M_j = (w_j w_j^T) . (G / sigma_j^2) + I_K = W_j Lam_j W_j
+    M_j = I_K + W_j G W_j / sigma_j^2 = W_j Lam_j W_j,
+    h_j = W_j H_{.j} / sigma_j^2 = W_j b_j.
 
-is built by pure broadcasting -- O(p K^2) in memory and flops, versus
-O(p K n) and O(p K^2 n) for the direct per-row outer products C_j C_j^T
-with C_j = W_j eta / sigma_j.  The perturbed right-hand side
+With L_j L_j^T = M_j and independent z_j ~ N_K(0, I_K), draw
 
-    phi_j = W_j eta (X_{.j} + sigma_j z_j) / sigma_j^2 + eps_j,
-    z_j ~ N(0, I_n), eps_j ~ N(0, I_K),
+    gamma_j = L_j^{-T} (L_j^{-1} h_j + z_j),
+    B_j     = W_j gamma_j.
 
-has noise covariance (w_j w_j^T) . (G/sigma_j^2) + I_K = M_j (the term
-W_j eta z_j / sigma_j is C_j z_j), and data and noise contributions are
-folded into a single eta @ (X + Z^T sigma) matmul.  The draw is mapped
-back by B_j = w_j . gamma_j with gamma_j = M_j^{-1} phi_j.  Exactness:
+The whitened draw has mean M_j^{-1} h_j and covariance
+L_j^{-T} L_j^{-1} = M_j^{-1}.  Mapping back gives the required
+conditional mean W_j M_j^{-1} W_j b_j = Lam_j^{-1} b_j and covariance
+W_j M_j^{-1} W_j = Lam_j^{-1}.  This uses p K standard normals.
 
-    mean: W M^{-1} W b = W (W Lam W)^{-1} W b = Lam^{-1} b,
-    cov : W M^{-1} M M^{-1} W = W (W Lam W)^{-1} W = Lam^{-1}.
-
-Numerical merits:
-    * the raw precision Lam_j has diagonal entries phi_jk tau_k =
-      1/w_jk^2 spanning the whole single-precision spectrum on heavily
-      shrunk coordinates (tau_k = prod delta_l grows exponentially in
-      k, up to overflow in direct float32 arithmetic -- the regime the
-      pipeline was designed for; float64 postpones but does not remove
-      the issue, and the whitened form is used at every working
-      precision); whitening turns those into near-zero data terms in
-      M_j = I + PSD;
-    * w_jk -> 0 decouples coordinate k (M_j[k,k] -> 1, gamma_k ~ N(0,1),
-      B_jk = w_jk gamma_k -> 0): exact zeros in D cannot produce inf/NaN;
-    * M_j = I + PSD by construction, so the batched Cholesky needs no
-      fallback branch.
+Whitening avoids forming 1/w_jk^2, which can overflow for strongly
+shrunk coordinates.  The formulas in terms of G, H and W_j extend
+continuously to zero scales.  At w_jk = 0 the corresponding coordinate
+decouples in M_j and the returned B_jk is zero.
 
 JAX-specific notes
 ------------------
-* Working precision (float32 by default; switchable process-wide via
-  ``mgp.set_precision`` or per estimator through its ``precision``
-  parameter): every array input is coerced to the working dtype on
-  entry.  Takes an explicit jax.random.PRNGKey as its first argument.
-  (The design comments reference the float32 magnitudes the machinery
-  was originally designed for; the guards remain active and correct in
-  float64 as well.)
-* jnp.linalg.cholesky and jax.scipy.linalg.cho_solve both handle the
-  leading batch dimension p natively (the rhs is passed with a trailing
-  singleton axis, phi[..., None], the non-deprecated batched form).
-* The whitened system below avoids forming the prior precision matrix
-  explicitly; D holds the prior standard deviations
-  w_jk = 1/sqrt(phi_jk tau_k).
+* Inputs are coerced to the working dtype (float32 by default),
+  selected by ``mgp.set_precision`` or the estimator's ``precision``.
+* Both triangular solves are batched over p rows.  Each right-hand
+  side is a (K, 1) column vector.
 """
 
 import jax
@@ -116,11 +91,9 @@ def B_sample(
     eta : array-like, shape (K, n)
         Latent factors, column i is eta_i (output of eta_sample()).
     sigma2 : array-like, shape (p,)
-        Diagonal variances sigma_j^2 of Omega (output of
-        Sigma2_sample.py).  Floored at tiny**0.5 before use (sigma_j >=
-        tiny**0.25), so a perfect fit cannot overflow the divisions;
-        the perturbation is invisible (binds only for sigma_j^2 <
-        tiny**0.5, i.e. ~1.1e-19 in float32 / ~1.5e-154 in float64).
+        Diagonal variances of Omega.  The conditional uses variances
+        floored at tiny**0.5 (~1.1e-19 in float32, ~1.5e-154 in
+        float64) to limit the magnitude of inverse variances.
 
     Returns
     -------
@@ -133,8 +106,7 @@ def B_sample(
     eta = jnp.asarray(eta, dtype=_F64)
     sigma2 = jnp.asarray(sigma2, dtype=_F64)
 
-    K, n = eta.shape
-    p = X.shape[1]
+    p, K = X.shape[1], eta.shape[0]
 
     s2 = jnp.maximum(sigma2, jnp.finfo(_F64).tiny ** 0.5)
 
@@ -145,19 +117,9 @@ def B_sample(
     M = D[:, :, None] * D[:, None, :] * (G / s2[:, None, None])
     M = M + jnp.eye(K, dtype=_F64)                             # M_j += I_K
 
-    # ---- perturbed right-hand side -----------------------------------------
-    # phi_j = w_j . eta (X_{.j} + sigma_j z_j) / sigma_j^2 + eps_j; the
-    # noise w_j (eta z_j)/sigma_j + eps_j has covariance M_j.
-    key_z, key_e = jax.random.split(key)
-    Z = jax.random.normal(key_z, (p, n), dtype=_F64)
-    E = X + Z.T * jnp.sqrt(s2)[None, :]      # X_{.j} + sigma_j z_j, (n, p)
-    phi = D * ((eta @ E) / s2).T + jax.random.normal(
-        key_e, (p, K), dtype=_F64
-    )
-
-    # ---- solve and map back: B_j = w_j . M_j^{-1} phi_j --------------------
-    # Plain Cholesky: M_j = I + PSD by construction, so no fallback
-    # branch.  The driver audits finiteness of the chain per chunk.
+    rhs = D * ((eta @ X) / s2).T                             # (p, K)
     L = jnp.linalg.cholesky(M)                                # (p, K, K)
-    gamma = jsla.cho_solve((L, True), phi[..., None]).squeeze(-1)
-    return D * gamma
+    y = jsla.solve_triangular(L, rhs[..., None], lower=True)
+    z = jax.random.normal(key, (p, K), dtype=_F64)
+    gamma = jsla.solve_triangular(L, y + z[..., None], lower=True, trans="T")
+    return D * gamma.squeeze(-1)

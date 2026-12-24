@@ -37,16 +37,12 @@ paper's order,
              with S_l = sum_{j=1}^{p} phi_jl B_jl^2  and
              tau_l^{(h)} = tau_l / delta_h = prod_{t <= l, t != h} delta_t,
 
-The Step-5 scan is Gauss-Seidel, as in the paper's Gibbs sweep: the
-joint conditional pi(delta | B, phi) does NOT factorize over h (tau_l
-contains the cross products delta_h delta_t), so drawing all K
-increments simultaneously from rates computed at the old state would be
-a Jacobi-style update whose invariant distribution is not the target
-posterior.  Each of the K draws therefore recomputes tau from the
-current state (lax.fori_loop; the body is compiled once, so AOT compile
-time does not grow with K).
+The Step-5 scan is Gauss-Seidel.  The conditional rates depend on
+previous draws in the same sweep.  Only the independent unit-rate
+Gamma variates can be drawn in a batch.  Two linear scans combine
+the old suffixes with the refreshed prefixes to compute the rates.
 
-and returns the prior standard deviations
+The shrinkage block also returns the prior standard deviations
 
     D_jh = 1 / sqrt(phi_jh tau_h)
 
@@ -70,30 +66,13 @@ Both directions poison the chain downstream:
 so tau is NEVER materialized standalone.  The canonical state is
 log delta (a K-vector); every quantity below is assembled in log space:
 
-* log tau = lax.cumsum(log delta): exact, no overflow.
-* The delta-rate needs A_h = sum_{l>=h} tau_l S_l with S_l =
-  sum_j phi_jl B_jl^2.  Each term tau_l S_l is O(p) (a chi-square_p-like
-  quantity, since B_jl^2 ~ (phi_jl tau_l)^{-1} marginally), but its
-  FACTORS individually range over the whole float32 spectrum -- in the
-  real chain, a deeply shrunk column has tau_l = e^{~100} and loadings
-  B_jl ~ e^{-50}, whose SQUARES underflow below the smallest float32
-  subnormal (2^{-149} ~ 1.4e-45) and would zero out a direct sum S_l.
-  Both S_l and A_h are therefore assembled in log space:
-      log S_l = logsumexp_j( log phi_jl + 2 log|B_jl| ),
-                exact zeros give -inf terms; an all-zero (dead) column
-                gives log S_l = -inf and drops out of every rate --
-                the correct mathematics (0 * tau = 0), essential
-                numerically since dead columns carry enormous tau_l;
-      v_l = log tau_l + log S_l,
-      log A_h = logsumexp_{l>=h} v_l  (per-step masked logsumexp over
-                                       the columns l >= h, recomputed at
-                                       every draw of the sequential scan
-                                       from the LATEST log delta state),
-      log rate_h = logaddexp(0, log A_h - log delta_h - log 2)
-                 = log( 1 + A_h / (2 delta_h) ).
-  The exponent is clipped at _LOG_CAP_RATE = 80 (rate <= 5.5e34): beyond it
-  the column is astronomically dead, the draw is ~0 either way, and the
-  clip only prevents exp() overflow -- statistically invisible.
+* log tau = cumsum(log delta) avoids forming a product of increments.
+* Squaring a tiny loading can underflow even when tau_l S_l is moderate.
+  We compute log S_l = logsumexp_j(log phi_jl + 2 log|B_jl|).
+  A zero column gives log S_l = -inf and contributes zero to every rate.
+  The reverse scan combines S_l terms with logaddexp.  The forward scan
+  adds the log of the updated prefix product and caps log rate_h at 80
+  before exponentiating.
 * The phi-rate term tau_h B_jh^2 is assembled as
   exp( log tau_h + 2 log|B_jh| ) with the same exponent cap: the true
   product is O(1/phi_jh), and the cap only fires when the resulting phi
@@ -222,30 +201,18 @@ def delta_sample(
         delta_h | ... ~ Ga( a2 + p(K - h + 1)/2,
                             1 + (1/2) sum_{l=h}^{K} tau_l^{(h)} S_l ),  h >= 2,
 
-    with S_l = sum_j phi_jl B_jl^2 and tau_l^{(h)} = tau_l / delta_h
-    (a product over the OTHER delta's -- it does not depend on delta_h,
-    which is why the full conditional is a Gamma at all).  Writing
-    A_h = sum_{l>=h} tau_l S_l, the rate is 1 + A_h / (2 delta_h), and
-    S_l, A_h and the rate are all assembled through the log-space
-    machinery of the module docstring: the individual factors tau_l, S_l
-    and even the squared loadings B_jl^2 span the whole float32 spectrum
-    (deeply shrunk columns have B_jl^2 below the smallest subnormal),
-    while every product tau_l S_l is O(p).
+    with S_l = sum_j phi_jl B_jl^2 and tau_l^{(h)} = prod_{t<=l, t!=h} delta_t.
+    At column h this product uses new increments to the left and old
+    increments to the right.  In one-based notation,
 
-    The scan is SEQUENTIAL (Gauss-Seidel), matching the paper's Gibbs
-    sweep: the joint conditional pi(delta | B, phi) does NOT factorize
-    over h (tau_l contains the cross products delta_h delta_t), so
-    drawing all K increments simultaneously from rates computed at the
-    old state would be a Jacobi-style update whose invariant
-    distribution is not the target posterior.  The loop is a
-    lax.fori_loop with one jax.random.gamma call per column, so the
-    body is compiled once and AOT compile time does not grow with K.
+        R_K = S_K,  R_h = S_h + delta_{h+1,old} R_{h+1},
+        P_0 = 1,    P_h = P_{h-1} delta_{h,new}.
 
-    Dead columns (all loadings exactly 0) produce log S_l = -inf and
-    drop out of every rate: the correct mathematics (0 times anything
-    contributes 0), and essential numerically, since a dead column
-    typically carries an enormous tau_l whose spurious inclusion would
-    overflow any direct sum.
+    Thus sum_{l>=h} tau_l^{(h)} S_l = P_{h-1} R_h.  A reverse scan
+    computes all R_h before any update.  A forward scan divides each
+    independent unit-rate Gamma variate by 1 + P_{h-1} R_h / 2 and
+    immediately updates P_h.  Both scans use log space and take O(K)
+    work after the O(p K) column reduction.
 
     Parameters
     ----------
@@ -256,9 +223,7 @@ def delta_sample(
         Local shrinkage parameters (the output of phi_sample in the
         same sweep; the paper's cycle draws phi before delta).
     log_delta : array-like, shape (K,)
-        log of the CURRENT delta state: the scan refreshes it in place,
-        column by column, and delta_h enters its own rate through
-        tau_l^{(h)} = tau_l / delta_h.
+        Log increments entering this sweep, used for the old suffixes.
     a1, a2 : float
         Shape hyperparameters of the delta priors
         delta_1 ~ Ga(a1, 1), delta_l ~ Ga(a2, 1).
@@ -275,44 +240,32 @@ def delta_sample(
     log_delta = jnp.asarray(log_delta, dtype=_F64)
     p, K = B.shape
 
-    # column sums S_l = sum_j phi_jl B_jl^2, assembled in log space ONCE
-    # (they do not depend on delta): deeply shrunk columns have |B_jl|
-    # ~ 1/sqrt(tau_l) whose SQUARES fall below the smallest float32
-    # subnormal (2^-149 ~ 1.4e-45) and would underflow a direct sum to
-    # zero.  logsumexp over the per-element log terms is exact within
-    # float64 rounding; exact zeros give -inf terms, and an all-zero
-    # (dead) column gives log S_l = -inf, dropping out of every
-    # downstream rate.
+    # A zero column contributes log S_l = -inf, including in a zero suffix.
     log_S = logsumexp(jnp.log(phi) + 2.0 * jnp.log(jnp.abs(B)), axis=0)
 
-    keys = jax.random.split(key, K)
-    cols = jnp.arange(K)
+    def suffix(log_tail, inputs):
+        log_s, log_old = inputs
+        log_r = jnp.logaddexp(log_s, log_tail)
+        # Include old delta_h only in the carry for the column to its left.
+        return log_old + log_r, log_r
 
-    def step(h, log_delta):
-        # Sequential (Gauss-Seidel) full conditional of delta_h given
-        # B, phi and the LATEST delta_{-h}: delta_1..delta_{h-1} have
-        # already been refreshed this sweep, so tau is recomputed from
-        # the current state at every step.
-        log_tau = jnp.cumsum(log_delta)
-        # v_l = log(tau_l S_l); log A_h = logsumexp_{l >= h} v_l with
-        # earlier columns masked and dead columns (-inf) dropping out.
-        log_A = logsumexp(jnp.where(cols >= h, log_tau + log_S, -jnp.inf))
-        # shapes: h = 1 -> a1 + pK/2;  h >= 2 -> a2 + p(K-h+1)/2
-        # (h is 0-based here, so K - h = K - (h_1-based - 1)).
-        shape = jnp.where(h == 0, a1, a2) + 0.5 * p * (K - h)
-        # rate_h = 1 + A_h / (2 delta_h), in log space with a cap.
-        log_rate = jnp.logaddexp(
-            jnp.asarray(0.0, dtype=_F64),
-            log_A
-            - jax.lax.dynamic_index_in_dim(log_delta, h, keepdims=False)
-            - _LN2,
-        )
-        log_rate = jnp.minimum(log_rate, _LOG_CAP_RATE)
-        key_h = jax.lax.dynamic_index_in_dim(keys, h, keepdims=False)
-        delta_h = jax.random.gamma(key_h, shape, dtype=_F64) / jnp.exp(log_rate)
-        return log_delta.at[h].set(jnp.log(jnp.maximum(delta_h, _tiny())))
+    _, log_R = jax.lax.scan(
+        suffix, jnp.asarray(-jnp.inf, dtype=_F64), (log_S, log_delta), reverse=True
+    )
 
-    return jax.lax.fori_loop(0, K, step, log_delta)
+    shapes = jnp.full((K,), a2, dtype=_F64).at[0].set(a1)
+    shapes += (0.5 * p) * jnp.arange(K, 0, -1, dtype=_F64)
+    gamma = jax.random.gamma(key, shapes, dtype=_F64)
+
+    def update(log_prefix, inputs):
+        log_r, g = inputs
+        log_rate = jnp.logaddexp(0.0, log_prefix + log_r - _LN2)
+        rate = jnp.exp(jnp.minimum(log_rate, _LOG_CAP_RATE))
+        log_new = jnp.log(jnp.maximum(g / rate, _tiny()))
+        return log_prefix + log_new, log_new
+
+    _, log_new = jax.lax.scan(update, jnp.asarray(0.0, dtype=_F64), (log_R, gamma))
+    return log_new
 
 
 def prior_scales(

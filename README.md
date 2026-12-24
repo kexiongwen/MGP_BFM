@@ -149,6 +149,15 @@ sampler.
 | `CaviMGP` | `"spectral_varimax"` | `"spectral"`, `"ppca"` |
 | `GibbsMGP` | `"prior"` | `"spectral_varimax"` |
 
+**Gibbs reproducibility.** The Gaussian updates add standard normal noise
+between triangular solves. The sampler draws the unit-rate Gamma variates
+for all column multipliers in one batch, then updates their conditional
+rates sequentially using the old suffixes and refreshed prefixes. These
+changes preserve the conditional laws in exact arithmetic. Fixed seeds give
+different draws from earlier implementations, including for `sample_factors()`.
+For reproducible draws, keep the code version, backend, precision, settings
+and seeds fixed.
+
 `GibbsMGP(K=50, seed=2025)` sets all loadings to zero and draws the residual
 precisions (`σ_j⁻²`), local precisions (`φ_jk`), and global multipliers
 (`δ_k`) independently from the configured Gamma priors in the Model section
