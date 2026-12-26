@@ -49,6 +49,9 @@ pip install -e ".[test]"            # optional: pytest and scipy (numerical chec
 Optional dependencies are imported lazily. You can also simply put the
 repository on `sys.path` and `import mgp` — no build step is required.
 
+The [Section 6.1 simulation guide](simulation_studies/README.md) covers the
+four MGP benchmarks, a short CPU check and how to resume GPU runs.
+
 ## Quick start
 
 ```python
@@ -147,7 +150,7 @@ sampler.
 | Estimator | Default `init_method` | Other supported methods |
 | --- | --- | --- |
 | `CaviMGP` | `"spectral_varimax"` | `"spectral"`, `"ppca"` |
-| `GibbsMGP` | `"prior"` | `"spectral_varimax"`, `"ppca"` |
+| `GibbsMGP` | `"prior"` | `"spectral_varimax"`, `"ppca"`, `"standard_normal"` |
 
 **Gibbs reproducibility.** The Gaussian updates add standard normal noise
 between triangular solves. The sampler draws the unit-rate Gamma variates
@@ -214,6 +217,12 @@ and rate $(\nu+\tau_h^{(0)} B_{0,jh}^2)/2$. The first regular sweep draws
 the scores conditional on $X$, $B_0$ and $v$, then updates all loading
 columns before refreshing the shrinkage parameters. PPCA ignores `init_seed`.
 
+With `init_method="standard_normal"`, Gibbs draws all entries of $B_0$
+independently from $N(0,1)$ using `np.random.default_rng(init_seed)`.
+It sets $v=1$ and uses the same formulas above for the initial column
+multipliers and the conditional draw of local precisions. The Gibbs
+`seed` controls that draw and the subsequent sweeps.
+
 For CAVI, every loading row starts with covariance `(v / n) I_K`. The first
 score update uses precision `1 / v`. CAVI then updates the MGP shrinkage and
 feature-specific noise factors for the initial ELBO.
@@ -225,6 +234,9 @@ gs = GibbsMGP(K=50, seed=2025).fit(X)
 vi_spectral = CaviMGP(K=50, init_method="spectral").fit(X)
 vi_ppca = CaviMGP(K=50, init_method="ppca", center=True).fit(X)
 gs_ppca = GibbsMGP(K=50, init_method="ppca", center=True, seed=2025).fit(X)
+gs_normal = GibbsMGP(
+    K=50, init_method="standard_normal", init_seed=2026, seed=2025,
+).fit(X)
 gs_spectral = GibbsMGP(
     K=50, init_method="spectral_varimax", init_seed=2026, seed=2025,
 ).fit(X)
@@ -247,7 +259,16 @@ working precision.
 arguments. The initializer derives its rank and loading covariance from the
 prepared data as described above. Both CAVI entry points default to
 `"spectral_varimax"`. The Gibbs entry points, `GibbsMGP` and `GS_MGP`,
-default to `"prior"` and also accept `"spectral_varimax"` and `"ppca"`.
+default to `"prior"` and also accept `"spectral_varimax"`, `"ppca"` and
+`"standard_normal"`.
+
+## Gibbs timing
+
+`sampling_sec_` measures synchronized execution of the burn-in and sampling
+kernels in seconds. `runtime_sec_` measures the entire scan loop, including
+key slicing, transfers of retained samples and host checks.
+`initialization_sec_` measures initialization and sweep key setup.
+`compile_sec_` measures ahead-of-time compilation of the scan runners.
 
 ## Standardization
 
@@ -339,7 +360,8 @@ explicitly supplied non-finite `reference=` is a caller `ValueError`. With
 ```text
 mgp/                 package: estimators and inference engines (_gs, _vi, _rsp)
 examples/            demo1.ipynb, demo2.ipynb (executed notebooks)
-tests/               spectral-initialization and MGP ELBO numerical contracts
+simulation_studies/  Section 6.1 MGP benchmarks, seeds and diagnostics
+tests/               estimator, sampler and simulation checks
 MGP_CAVI.md          mean-field CAVI specification note
 Factor_Switching.md  rotation-sign-permutation alignment note
 pyproject.toml       packaging metadata (version 0.2.1)

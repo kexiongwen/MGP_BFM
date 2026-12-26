@@ -48,8 +48,11 @@ uses the supplied Gaussian moments. For a probabilistic PCA start, pass
 ``init_method="ppca"`` to :class:`CaviMGP` or :class:`GibbsMGP`. It takes
 the prepared data at numerical rank d >= 2, seeds up to d - 1 directions, and
 uses a common residual variance for the first factor-score update.
-Gibbs matches the initial column precisions to the PPCA loading energies
-and draws the local precisions from their conditional posterior.
+Gibbs also supports ``init_method="standard_normal"`` for iid N(0, 1)
+loadings drawn with ``init_seed`` and unit residual variances. For both
+PPCA and standard normal starts, Gibbs matches column precisions to the
+initial loading energies and draws the local precisions from their
+conditional posterior using ``seed``.
 
 Standardization: the MGP prior is calibrated for unit-variance columns.
 Estimators accept ``standardize=True`` (scale stored in ``x_scale_``)

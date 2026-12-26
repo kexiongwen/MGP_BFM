@@ -69,7 +69,7 @@ class GibbsMGP(BaseMGP):
         On a GPU backend, record each compiled chunk as one CUDA graph
         (XLA command buffers); elsewhere a warning is issued and the
         plain runner is used.
-    init_method : {"prior", "spectral_varimax", "ppca"}, default "prior"
+    init_method : {"prior", "spectral_varimax", "ppca", "standard_normal"}, default "prior"
         ``prior`` starts all loadings at zero and uses ``seed`` to draw
         the residual precisions, local precisions and column multipliers
         independently from their configured Gamma priors.
@@ -78,12 +78,13 @@ class GibbsMGP(BaseMGP):
         ``ppca`` takes the prepared data at numerical rank d >= 2, retains
         min(K, d - 1) principal directions, and starts all residual
         variances at the PPCA estimate v. Surplus loadings start at zero.
-        Each column precision is 1 / (mean_j B_jh^2 + v/n). The Gibbs
-        ``seed`` controls the conditional draw of phi and the subsequent
-        sweeps, starting with eta given the PPCA loadings and noise.
+        ``standard_normal`` draws iid N(0, 1) loadings with NumPy and
+        sets v = 1. Both PPCA and standard normal initialize column
+        precisions as 1 / (mean_j B_jh^2 + v/n). The Gibbs ``seed``
+        controls the conditional draw of phi and the subsequent sweeps.
     init_seed : nonnegative int, default 2026
-        NumPy seed used only for spectral loading columns beyond the
-        numerical data rank. Ignored by the prior and PPCA starts.
+        NumPy seed for all standard normal loadings, or for spectral
+        columns beyond the numerical rank. Ignored by prior and PPCA.
     verbose : bool, default True
         Print progress about every 10% of the sweeps.
 
@@ -111,7 +112,14 @@ class GibbsMGP(BaseMGP):
         PPCA reports the numerical rank, retained rank and initial
         common noise variance (``ppca_noise_variance``).
     runtime_sec_ : float
-        Wall-clock seconds of the scan loop (excludes AOT compilation).
+        Wall-clock seconds of the scan loop, including key slicing,
+        sample transfers and host checks.
+    sampling_sec_ : float
+        Synchronized execution time in seconds for the burn-in and
+        sampling kernels only.
+    initialization_sec_, compile_sec_ : float
+        Seconds to initialize the chain and its keys, and to compile
+        the scan runners ahead of time, respectively.
     B_hat_, sigma2_hat_, Sigma_ : numpy arrays
         Posterior-mean point estimates (see :class:`mgp.base.BaseMGP`);
         with ``standardize=True`` they are on the standardized scale
@@ -257,6 +265,9 @@ class GibbsMGP(BaseMGP):
         self.seed_ = out["seed"]
         self.initialization_method_ = out["initialization_method"]
         self.initialization_info_ = out["initialization_info"]
+        self.initialization_sec_ = out["initialization_sec"]
+        self.compile_sec_ = out["compile_sec"]
+        self.sampling_sec_ = out["sampling_sec"]
         self.runtime_sec_ = out["runtime_sec"]
         self._B_hat = self.B_samples_.mean(axis=0)
         self._sigma2_hat = self.sigma2_samples_.mean(axis=0)

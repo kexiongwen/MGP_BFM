@@ -18,8 +18,8 @@ draws as host-side numpy arrays in the working precision.
 Public API
 ----------
 GS_MGP        : full Gibbs sampler driver (chunked jax.lax.scan chain),
-               prior initialization by default, with spectral-varimax
-               and PPCA options
+               prior initialization by default, with spectral-varimax,
+               PPCA and standard normal options
 shrinkage    : MGP shrinkage draw given B -- phi [step 4], delta
                [step 5] -> D = 1/sqrt(phi tau); (a1, a2) are fixed
                input hyperparameters (the paper's Step 6 MH update of

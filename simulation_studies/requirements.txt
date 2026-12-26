@@ -1,0 +1,6 @@
+# From the repository root, run:
+# python -m pip install -r simulation_studies/requirements.txt
+# On a CPU-only Linux host, install jax and numpy without the CUDA extra.
+jax[cuda12]>=0.8.1; sys_platform == "linux"
+jax>=0.8.1; sys_platform != "linux"
+numpy>=1.26

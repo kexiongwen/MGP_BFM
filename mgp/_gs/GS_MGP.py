@@ -57,9 +57,8 @@ JAX-specific notes
   and every module derives its dtype from the mgp._precision constants.
   jax's x64 mode is enabled by the top-level mgp import (required for
   the float64 regime, and left enabled afterwards).
-* Randomness is explicit: `seed` seeds one jax.random.PRNGKey that is
-  split into one key per sweep up front; the same seed reproduces the
-  same chain.
+* The Gibbs `seed` determines one JAX key per sweep up front. Keep
+  `init_seed` fixed as well for starts that draw loadings with NumPy.
 * The chain is executed as jax.lax.scan over the sweep keys, in chunks
   of at most _CHUNK sweeps: each chunk is ONE compiled XLA While loop
   (the full 4-step sweep inside), with no Python dispatch or host
@@ -72,8 +71,10 @@ JAX-specific notes
   remainder).  Thinning therefore costs no extra device memory or host
   traffic, and a device-side finiteness flag preserves the per-sweep
   audit.  Compilation is cached per (chunk length, thin, shapes) across
-  GS_MGP calls and is done ahead of time (lower().compile()), so no
-  compilation is counted in runtime_sec.  With graph=True (GPU only),
+  GS_MGP calls and is done ahead of time (lower().compile()). The
+  sampling_sec timer covers only synchronized runner calls, while
+  runtime_sec also includes key slicing, transfers and host checks.
+  With graph=True (GPU only),
   the runners are compiled with XLA command buffers, so each chunk is
   additionally recorded as ONE CUDA graph and replayed.
 * All Gamma draws are EXACT (jax.random.gamma is a pure XLA primitive,
@@ -258,12 +259,9 @@ def _audit_host(arrs: tuple[np.ndarray, ...], upto: int,
         )
 
 
-def _ppca_initial_state(phi_key, X, K, nu):
-    """Seed the chain from PPCA and draw phi conditional on B and tau."""
-    from .._spectral import ppca_seeds
-
-    B0, noise, _, _, info = ppca_seeds(X, K, dtype=np.dtype(_F64))
-    n, p = X.shape
+def _matched_initial_state(phi_key, B0, noise, n, nu):
+    """Match column precisions to loading energies for a common noise variance."""
+    p = B0.shape[0]
     # 1/tau_h = ||B0[:, h]||^2 / p + v/n. Compute its square root
     # in host float64 without squaring large loadings. Even an all-zero
     # column has finite precision n/v. The sampler carries log increments.
@@ -276,8 +274,33 @@ def _ppca_initial_state(phi_key, X, K, nu):
     phi = phi_sample(phi_key, B, jnp.cumsum(log_delta), nu)
     valid = jnp.all(jnp.isfinite(log_delta)) & jnp.all(jnp.isfinite(phi) & (phi > 0))
     if not bool(valid):
-        raise FloatingPointError("invalid PPCA shrinkage state; check data and nu")
-    return (B, sigma2, phi, log_delta), info
+        raise FloatingPointError("invalid initial shrinkage state; check data and nu")
+    return B, sigma2, phi, log_delta
+
+
+def _ppca_initial_state(phi_key, X, K, nu):
+    """Seed the chain from PPCA and draw phi conditional on B and tau."""
+    from .._spectral import ppca_seeds
+
+    B0, noise, _, _, info = ppca_seeds(X, K, dtype=np.dtype(_F64))
+    return _matched_initial_state(phi_key, B0, noise, X.shape[0], nu), info
+
+
+def _standard_normal_initial_state(phi_key, X, K, nu, init_seed):
+    """Start with iid N(0, 1) loadings and unit residual variances."""
+    if (isinstance(init_seed, (bool, np.bool_))
+            or not isinstance(init_seed, (int, np.integer)) or init_seed < 0):
+        raise ValueError("init_seed must be a nonnegative integer")
+    n, p = X.shape
+    if n < 1 or p < 1:
+        raise ValueError("standard_normal requires nonempty data")
+    dtype = np.dtype(_F64)
+    # Draw in NumPy float64 before rounding, matching the simulation benchmarks.
+    B0 = np.random.default_rng(init_seed).standard_normal((p, K)).astype(dtype, copy=False)
+    noise = np.ones(p, dtype=dtype)
+    info = dict(method="standard_normal", init_seed=int(init_seed),
+                precision=dtype.name, noise_variance=1.0)
+    return _matched_initial_state(phi_key, B0, noise, n, nu), info
 
 
 def GS_MGP(
@@ -361,19 +384,19 @@ def GS_MGP(
         fixed seed still reproduces the chain.  Requires a GPU backend;
         on CPU/TPU a RuntimeWarning is issued and the run proceeds with
         the plain runners.
-    init_method : {"prior", "spectral_varimax", "ppca"}, default "prior"
+    init_method : {"prior", "spectral_varimax", "ppca", "standard_normal"}, default "prior"
         The prior start sets all loadings to zero and independently draws
         residual precisions, local precisions and column multipliers from
         their configured priors using ``seed``.  The spectral start
         rotates and orders thin-SVD loadings and uses a residual variance
         seed per variable. The PPCA start requires numerical rank >= 2.
-        It uses principal-axis loadings B and a common noise variance v,
-        sets tau_h = 1 / (mean_j B_jh^2 + v/n), and uses ``seed`` to
-        draw phi conditional on B and tau. The first sweep draws eta
-        conditional on X, B and v before updating B.
+        It uses principal-axis loadings B and a common noise variance v.
+        The standard normal start uses iid N(0, 1) loadings and v = 1.
+        Both set tau_h = 1 / (mean_j B_jh^2 + v/n) and use ``seed`` to
+        draw phi conditional on B and tau before the first sweep.
     init_seed : nonnegative int, default 2026
-        NumPy seed used only for spectral loading columns beyond the
-        numerical data rank. Ignored by the prior and PPCA starts.
+        NumPy seed for all standard normal loadings, or for spectral
+        columns beyond the numerical rank. Ignored by prior and PPCA.
 
     Returns
     -------
@@ -389,8 +412,11 @@ def GS_MGP(
         "seed"    : the seed actually used;
         "initialization_method", "initialization_info" : selected
                     starting method and its diagnostics;
-        "runtime_sec" : wall-clock seconds of the scan loop (excludes
-                    the ahead-of-time JIT compilation).
+        "initialization_sec" : chain initialization and sweep key setup;
+        "compile_sec" : ahead-of-time compilation of scan runners;
+        "sampling_sec" : synchronized burn-in and sampling kernels;
+        "runtime_sec" : wall-clock seconds of the scan loop, including
+                    key slicing, sample transfers and host checks.
 
     Initialization: the default prior start sets every loading to zero
     and draws the shrinkage and noise precisions from their priors.  The
@@ -401,9 +427,11 @@ def GS_MGP(
     the host -- use thinning for very large p.
     """
     if not isinstance(init_method, str) or init_method not in (
-        "spectral_varimax", "prior", "ppca",
+        "spectral_varimax", "prior", "ppca", "standard_normal",
     ):
-        raise ValueError("init_method must be 'prior', 'spectral_varimax' or 'ppca'")
+        raise ValueError(
+            "init_method must be 'prior', 'spectral_varimax', 'ppca' or 'standard_normal'"
+        )
     if seed is None:
         seed = int.from_bytes(os.urandom(4), "little")
     key = jax.random.PRNGKey(seed)
@@ -463,6 +491,7 @@ def GS_MGP(
     n, p = X.shape
 
     # ---- initialize ---------------------------------------------------------
+    t_init = time.perf_counter()
     delta_shapes = jnp.full((K,), a2, dtype=_F64).at[0].set(a1)
     if init_method == "prior":
         init_key, key = jax.random.split(key)
@@ -492,6 +521,11 @@ def GS_MGP(
         (B, sigma2, phi, log_delta), initialization_info = _ppca_initial_state(
             phi_key, X, K, nu,
         )
+    elif init_method == "standard_normal":
+        phi_key, key = jax.random.split(key)
+        (B, sigma2, phi, log_delta), initialization_info = _standard_normal_initial_state(
+            phi_key, X, K, nu, init_seed,
+        )
     else:
         from .._spectral import spectral_seeds
 
@@ -506,7 +540,8 @@ def GS_MGP(
 
     n_keep = (n_iter - burn_in) // thin
 
-    args = (X, nu, a1, a2, a_sigma, b_sigma)
+    state0 = (B, sigma2, phi, log_delta)
+    args = jax.device_put((X, nu, a1, a2, a_sigma, b_sigma))
 
     # one key per sweep, split up front: same seed -> same chain.  An
     # (n_iter + 1)-th child is reserved for the eta_last partial sweep
@@ -514,6 +549,8 @@ def GS_MGP(
     # construction, so it never collides with an in-chain sweep key.
     keys_all = jax.random.split(key, n_iter + 1)
     keys, key_extra = keys_all[:n_iter], keys_all[n_iter]
+    jax.block_until_ready((state0, args, keys, key_extra))
+    initialization_sec = time.perf_counter() - t_init
 
     # ---- runner selection (graph mode = XLA command buffers on GPU) ---------
     use_graph = graph and jax.default_backend() == "gpu"
@@ -526,21 +563,18 @@ def GS_MGP(
     run_burn = _run_burn_graph if use_graph else _run_burn
     run_keep = _run_keep_graph if use_graph else _run_keep
 
-    # ---- ahead-of-time compilation (not timed) ------------------------------
-    # One compilation per DISTINCT chunk length per runner (only shapes
-    # are traced, so which key slice feeds lower() is irrelevant).
-    state0 = (B, sigma2, phi, log_delta)
+    # Compile each distinct chunk length once and call the executables
+    # directly. The static thin argument is bound during lowering.
     burn_sizes = _chunk_sizes(burn_in, p, K)
     keep_sizes = _keep_chunk_sizes(n_iter - burn_in, p, K, thin)
-    start = 0
-    for c in set(burn_sizes):
-        run_burn.lower(state0, keys[start:start + c], *args).compile()
-        start += c
-    start = burn_in
-    for c in set(keep_sizes):
-        run_keep.lower(state0, keys[start:start + c], *args,
-                       thin=thin).compile()
-        start += c
+    key_specs = {c: jax.ShapeDtypeStruct((c, *keys.shape[1:]), keys.dtype)
+                 for c in set(burn_sizes + keep_sizes)}
+    t_compile = time.perf_counter()
+    burn_exec = {c: run_burn.lower(state0, key_specs[c], *args).compile()
+                 for c in set(burn_sizes)}
+    keep_exec = {c: run_keep.lower(state0, key_specs[c], *args, thin=thin).compile()
+                 for c in set(keep_sizes)}
+    compile_sec = time.perf_counter() - t_compile
 
     # ---- run ------------------------------------------------------------------
     state = state0
@@ -549,13 +583,17 @@ def GS_MGP(
     s2_keep = np.empty((n_keep, p), dtype=host_dtype)
 
     t_start = time.perf_counter()
+    sampling_sec = 0.0
     report = max(1, n_iter // 10)
     last_report = 0
 
     # burn-in: advance without collecting (audit the carried state per chunk)
     start = 0
     for c in burn_sizes:
-        state = run_burn(state, keys[start:start + c], *args)
+        chunk_keys = jax.block_until_ready(keys[start:start + c])
+        t_chunk = time.perf_counter()
+        state = jax.block_until_ready(burn_exec[c](state, chunk_keys, *args))
+        sampling_sec += time.perf_counter() - t_chunk
         start += c
         _audit_host((np.asarray(state[0]), np.asarray(state[1])), start)
         if verbose and (start - last_report >= report or start == n_iter):
@@ -567,9 +605,12 @@ def GS_MGP(
     # no extra device memory or host traffic.
     kept = 0
     for c in keep_sizes:
-        state, (Bc, s2c), chunk_ok = run_keep(
-            state, keys[start:start + c], *args, thin=thin
+        chunk_keys = jax.block_until_ready(keys[start:start + c])
+        t_chunk = time.perf_counter()
+        state, (Bc, s2c), chunk_ok = jax.block_until_ready(
+            keep_exec[c](state, chunk_keys, *args)
         )
+        sampling_sec += time.perf_counter() - t_chunk
         Bc, s2c = np.asarray(Bc), np.asarray(s2c)
         _audit_host((Bc, s2c), start + c, device_ok=chunk_ok)
         take = Bc.shape[0]
@@ -591,8 +632,7 @@ def GS_MGP(
     # eta_last / D_last: one extra partial draw from the final state
     # (eta from its exact conditional; D is deterministic in the final
     # shrinkage state).  key_extra is the reserved (n_iter + 1)-th child
-    # of the up-front split, so these draws are independent of every
-    # sweep key and the whole run stays reproducible from `seed` alone.
+    # of the up-front split, so the final eta draw uses a fresh key.
     eta_last = eta_sample(key_extra, X, state[0], state[1])
     D_last = prior_scales(state[2], state[3])
 
@@ -604,5 +644,8 @@ def GS_MGP(
         "seed": seed,
         "initialization_method": init_method,
         "initialization_info": initialization_info,
+        "initialization_sec": initialization_sec,
+        "compile_sec": compile_sec,
+        "sampling_sec": sampling_sec,
         "runtime_sec": runtime,
     }

@@ -37,3 +37,7 @@ PBMC/figures/
 
 # Local PBMC workflow notes
 PBMC/plan.md
+
+# Section 6.1 simulation outputs
+simulation_studies/results/
+simulation_studies/smoke_results/
