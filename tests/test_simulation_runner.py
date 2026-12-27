@@ -233,6 +233,35 @@ def test_protect_existing_results(small_study):
     assert output.read_bytes() == before[1]
 
 
+def test_original_runner_can_resume_legacy_default_offset(small_study, monkeypatch):
+    from simulation_studies.run_experiment1_ppca_mgp import run
+
+    key = "jax_random_seed_offset"
+    original = jax.config.jax_random_seed_offset
+    try:
+        jax.config.update(key, 0)
+        payload = run(small_study, smoke=True)
+        checkpoint = small_study / "checkpoint.json"
+        output = small_study / "summary.json"
+        for path in (checkpoint, output):
+            state = json.loads(path.read_text())
+            assert state["device"].pop(key) == 0
+            atomic_write_json(path, state)
+        before = checkpoint.read_bytes(), output.read_bytes()
+        monkeypatch.setattr(_runner, "_replication", lambda *a: pytest.fail("unexpected fit"))
+        jax.config.update(key, 1)
+        with pytest.raises(ValueError, match="configuration changed"):
+            run(small_study, smoke=True)
+        assert (checkpoint.read_bytes(), output.read_bytes()) == before
+        jax.config.update(key, 0)
+        assert run(small_study, smoke=True) == payload
+        assert checkpoint.read_bytes() == before[0]
+        # A new summary with an explicit zero can coexist with a legacy checkpoint.
+        assert run(small_study, smoke=True) == payload
+    finally:
+        jax.config.update(key, original)
+
+
 def test_atomic_write_failure_preserves_checkpoint(tmp_path):
     path = tmp_path / "checkpoint.json"
     atomic_write_json(path, {"completed": 1})

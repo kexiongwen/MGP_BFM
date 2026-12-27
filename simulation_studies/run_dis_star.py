@@ -48,13 +48,20 @@ RE_ATOL, RE_RTOL = 1e-10, 1e-8
 
 
 @dataclass
+class _Pending:
+    index: int
+    sigma: np.ndarray
+    X: np.ndarray | None  # None if the pair was already committed.
+
+
+@dataclass
 class _Job:
     folder: Path
     config: dict
     limit: int
     pairs: list[dict] = field(default_factory=list)
     environment: dict | None = None
-    pending: tuple[int, np.ndarray, str] | None = None
+    pending: _Pending | None = None
 
     @property
     def needs_fit(self):
@@ -72,6 +79,13 @@ def _digest(payload):
 
 def _array_hash(array):
     return hashlib.sha256(np.ascontiguousarray(array).view(np.uint8)).hexdigest()
+
+
+def _check_seed_offset(device, path):
+    offset = device.get("jax_random_seed_offset") if isinstance(device, dict) else None
+    current = jax.config.jax_random_seed_offset
+    if type(offset) is not int or offset != current:
+        raise ValueError(f"jax_random_seed_offset in {path} is {offset!r}, current value is {current}")
 
 
 def _study(history, scenario):
@@ -94,6 +108,7 @@ def _study(history, scenario):
         device = state.get("device")
         if not isinstance(device, dict) or device.get("matmul_precision") != "highest":
             raise ValueError(f"Missing or incompatible device configuration in {path}")
+        _check_seed_offset(device, path)
         models[start] = dict(**expected, device=device)
         rows = state["replications"]
         if len(rows) != len(seeds):
@@ -169,6 +184,10 @@ def _save_pending(path, job, index, data_hash, sigma):
         np.savez(stream, metadata=json.dumps(meta), checksum=_digest(meta), sigma=sigma)
 
 
+def _build_truth(scenario):
+    return getattr(_runner.SCENARIOS[scenario], f"build_scenario{scenario}_truth")()
+
+
 def _load_pending(path, job):
     """A crash after committing a pair can leave the previous PPCA file in place."""
     config, count = job.config, len(job.pairs)
@@ -184,9 +203,19 @@ def _load_pending(path, job):
                     or sigma.dtype != np.float64 or sigma.shape != (p, p)
                     or not np.isfinite(sigma).all()):
                 raise ValueError("Wrong configuration, index or covariance")
-            return index, sigma, meta["data_hash"]
+            data_hash = meta["data_hash"]
     except (BadZipFile, EOFError, KeyError, ValueError, TypeError) as exc:
         raise ValueError(f"Invalid PPCA checkpoint {path}: {exc}") from exc
+
+    if index < count:
+        return _Pending(index, sigma, None)
+    # Validate every active half-pair before any scenario fits, including --check-only.
+    scenario = config["scenario"]
+    B, omega, _ = _build_truth(scenario)
+    X = _runner.SCENARIOS[scenario].generate_dataset(config["seeds"][index], B, omega, n=config["n"])
+    if _array_hash(X) != data_hash:
+        raise ValueError(f"Regenerated dataset differs from {path}")
+    return _Pending(index, sigma, X)
 
 
 def _read_progress(job):
@@ -202,6 +231,7 @@ def _read_progress(job):
             or state.get("config") != config):
         raise ValueError(f"Incompatible or damaged {checkpoint}. Use another --output-dir.")
     job.environment = state["environment"]
+    _check_seed_offset(job.environment, checkpoint)
     job.pairs = state["replications"]
     count = len(job.pairs)
     if count > len(config["seeds"]) or any(r["rep_index"] != i for i, r in enumerate(job.pairs)):
@@ -222,27 +252,25 @@ def _run_group(job):
     pending = folder / "ppca_pending.npz"
     if not (folder / "checkpoint.json").exists():
         _save_checkpoint(job)
-    if job.pending is not None and job.pending[0] < len(job.pairs):
+    if job.pending is not None and job.pending.index < len(job.pairs):
         pending.unlink()
         job.pending = None
 
     if job.needs_fit:
-        B, omega, truth = getattr(experiment, f"build_scenario{scenario}_truth")()
+        B, omega, truth = _build_truth(scenario)
         truth_norm = float(np.linalg.norm(truth, ord="fro"))
         if not math.isfinite(truth_norm) or truth_norm <= 0:
             raise ValueError("Expected a finite nonzero population covariance")
     for i in range(len(job.pairs), job.limit):
         seed = config["seeds"][i]
-        X = experiment.generate_dataset(seed, B, omega, n=config["n"])
-        data_hash = _array_hash(X)
         label = f"[{folder.name}] {i + 1}/{len(config['seeds'])}"
         if job.pending is not None:
-            _, ppca, expected_hash = job.pending
+            ppca, X = job.pending.sigma, job.pending.X
             job.pending = None
-            if data_hash != expected_hash:
-                raise ValueError(f"Regenerated dataset differs from {pending}")
             print(f"{label} resuming after PPCA", flush=True)
         else:
+            X = experiment.generate_dataset(seed, B, omega, n=config["n"])
+            data_hash = _array_hash(X)
             print(f"{label} ppca", flush=True)
             ppca = _fit(config, i, "ppca", X)
             _save_pending(pending, job, i, data_hash, ppca)
@@ -293,7 +321,7 @@ def run(history_dir=HISTORY_DIR, output_dir=OUTPUT_DIR, *, scenario=None, max_re
             if not check_only:
                 stack.enter_context(results_lock(job.folder))
             _read_progress(job)
-            pending = job.pending is not None and job.pending[0] == len(job.pairs)
+            pending = job.pending is not None and job.pending.index == len(job.pairs)
             print(f"[{job.folder.name}] {len(job.config['seeds'])} historical pairs validated, "
                   f"{len(job.pairs)} Dis* pairs complete" + (", PPCA saved" if pending else ""),
                   flush=True)

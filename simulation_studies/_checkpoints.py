@@ -3,13 +3,14 @@
 from contextlib import contextmanager
 import errno
 import json
-from math import isfinite
+from math import isclose, isfinite
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 import warnings
 
 from .ESS import ESS_SUMMARY_KEYS
+from ._common import average_metrics_across_replications
 
 
 @contextmanager
@@ -55,6 +56,23 @@ def atomic_write_json(path: Path, payload: dict) -> None:
         stream.write((json.dumps(payload, indent=2, allow_nan=False) + "\n").encode())
 
 
+def _check_summary(state, checkpoint, completed):
+    """An interrupted extension can leave a valid summary of an earlier prefix."""
+    count = state["n_replications"]
+    summary = state["summary"]
+    if (type(count) is not int or not 1 <= count <= len(completed)
+            or any(str(i) not in completed for i in range(count))
+            or type(summary["n_replications"]) is not int or summary["n_replications"] != count
+            or state.get("device") != checkpoint.get("device")):
+        raise ValueError("summary has no matching checkpoint")
+    expected = average_metrics_across_replications([completed[str(i)] for i in range(count)])
+    for field in ("relative_covariance_error_mean", "relative_covariance_error_sd"):
+        value = summary[field]
+        if (type(value) not in (int, float) or not isfinite(value) or value < 0
+                or not isclose(value, expected[field], rel_tol=1e-12, abs_tol=1e-14)):
+            raise ValueError(f"summary {field} disagrees with checkpoint")
+
+
 def read_checkpoint(ckpt_path, summary_path, config, seeds, *, init_seeds=None):
     """Validate a study and its optional summary without modifying either file."""
     checkpoint = {}
@@ -69,15 +87,15 @@ def read_checkpoint(ckpt_path, summary_path, config, seeds, *, init_seeds=None):
         )
         try:
             state = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(state, dict) and isinstance(state.get("device"), dict):
+                # Legacy histories omitted the JAX default. Normalize only in memory.
+                offset = state["device"].setdefault("jax_random_seed_offset", 0)
+                if type(offset) is not int:
+                    raise ValueError("invalid jax_random_seed_offset")
             if not isinstance(state, dict) or any(state.get(k) != v for k, v in config.items()):
                 raise ValueError("run configuration changed")
             if path == summary_path:
-                count = state["n_replications"]
-                if (type(count) is not int or not 1 <= count <= len(completed)
-                        or any(str(i) not in completed for i in range(count))
-                        or state["summary"]["n_replications"] != count
-                        or state.get("device") != checkpoint.get("device")):
-                    raise ValueError("summary has no matching checkpoint")
+                _check_summary(state, checkpoint, completed)
                 continue
             checkpoint = state
             completed = state["replications"]

@@ -129,7 +129,7 @@ def test_cpu_guard_and_prefix_limits(study, monkeypatch):
     assert not study.calls and not list(study.output.rglob("*.json"))
 
 
-def _interrupt_second_start(study, monkeypatch):
+def _interrupt_second_start(study, monkeypatch, scenario=1):
     def interrupted(X, **kwargs):
         if kwargs["init_method"] == "standard_normal":
             raise InterruptedError
@@ -138,9 +138,9 @@ def _interrupt_second_start(study, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(_runner, "_sample", interrupted)
         with pytest.raises(InterruptedError):
-            ds.run(**study.options)
+            ds.run(study.history, study.output, scenario=scenario, allow_cpu=True)
     assert study.calls == [(13, "ppca")]
-    pending = study.folder / "ppca_pending.npz"
+    pending = study.output / f"experiment{scenario}_mgp" / "ppca_pending.npz"
     assert pending.exists()
     return pending
 
@@ -201,14 +201,114 @@ def test_preflight_checks_all_history_before_any_fit(study, fault):
     assert not study.calls and not study.output.exists()
 
 
-@pytest.mark.parametrize("fault", ["truncated", "dataset", "environment"])
+@pytest.mark.parametrize("fault", ["mean", "population_sd", "changed_row"])
+def test_preflight_compares_historical_re_summary_to_rows(study, fault):
+    folder = study.history / "experiment2_standard_normal_mgp"
+    checkpoint, summary = folder / "checkpoint.json", folder / "summary.json"
+    rows = json.loads(checkpoint.read_text())
+    report = json.loads(summary.read_text())
+    if fault == "changed_row":
+        rows["replications"]["1"]["relative_covariance_error"] += 0.01
+        checkpoint.write_text(json.dumps(rows))
+    else:
+        if fault == "mean":
+            report["summary"]["relative_covariance_error_mean"] += 0.01
+        else:
+            errors = [row["relative_covariance_error"] for row in rows["replications"].values()]
+            report["summary"]["relative_covariance_error_sd"] = np.std(errors, ddof=0)
+        summary.write_text(json.dumps(report))
+    before = checkpoint.read_bytes(), summary.read_bytes()
+    with pytest.raises(ValueError):
+        ds.run(study.history, study.output, max_reps=1, check_only=True)
+    assert not study.calls and not study.output.exists()
+    assert (checkpoint.read_bytes(), summary.read_bytes()) == before
+
+
+def test_history_summary_can_be_absent_or_cover_a_shorter_prefix(study):
+    (study.history / "experiment1_ppca_mgp" / "summary.json").unlink()
+    folder = study.history / "experiment1_standard_normal_mgp"
+    first = json.loads((folder / "checkpoint.json").read_text())["replications"]["0"]
+    path = folder / "summary.json"
+    report = json.loads(path.read_text())
+    report["n_replications"] = 1
+    report["summary"] = _runner.SCENARIOS[1].average_metrics_across_replications([first])
+    path.write_text(json.dumps(report))
+    assert ds.run(**study.options, check_only=True) == {"experiment1_mgp": 0}
+    report["summary"]["relative_covariance_error_sd"] = 0.01
+    path.write_text(json.dumps(report))
+    with pytest.raises(ValueError):
+        ds.run(**study.options, check_only=True)
+    assert not study.calls and not study.output.exists()
+
+
+def test_legacy_seed_offset_and_nonzero_replay(study):
+    key = "jax_random_seed_offset"
+    original = jax.config.jax_random_seed_offset
+    paths = list(study.history.rglob("*.json"))
+    for path in paths:
+        data = json.loads(path.read_text())
+        assert data["device"].pop(key) == original
+        path.write_text(json.dumps(data))
+    before = [path.read_bytes() for path in paths]
+    try:
+        jax.config.update(key, 0)
+        assert ds.run(**study.options, check_only=True) == {"experiment1_mgp": 0}
+        jax.config.update(key, 7)
+        for check_only in (True, False):
+            with pytest.raises(ValueError, match=key):
+                ds.run(**study.options, check_only=check_only)
+        assert not study.calls and not study.output.exists()
+        assert [path.read_bytes() for path in paths] == before
+
+        for path in paths:
+            data = json.loads(path.read_text())
+            data["device"][key] = 7
+            path.write_text(json.dumps(data))
+        ds.run(**study.options, max_reps=1)
+        checkpoint = study.folder / "checkpoint.json"
+        state = json.loads(checkpoint.read_text())
+        assert state["environment"][key] == 7
+        assert ds.run(**study.options, check_only=True) == {"experiment1_mgp": 1}
+        state.pop("checksum")
+        state["environment"][key] = 0
+        state["checksum"] = ds._digest(state)
+        checkpoint.write_text(json.dumps(state))
+        with pytest.raises(ValueError, match=key):
+            ds.run(**study.options, check_only=True)
+        assert study.calls == [(13, "ppca"), (13, "standard_normal")]
+    finally:
+        jax.config.update(key, original)
+
+
+@pytest.mark.parametrize("offset", [False, 0.0, "0", None, jax.config.jax_random_seed_offset + 1])
+def test_incompatible_seed_offset_in_second_start(study, offset):
+    folder = study.history / "experiment2_standard_normal_mgp"
+    for path in folder.glob("*.json"):
+        data = json.loads(path.read_text())
+        data["device"]["jax_random_seed_offset"] = offset
+        path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="jax_random_seed_offset"):
+        ds.run(study.history, study.output, allow_cpu=True)
+    assert not study.calls and not study.output.exists()
+
+
+@pytest.mark.parametrize("check_only", [True, False])
+def test_pending_dataset_checked_before_any_scenario_fits(study, monkeypatch, check_only):
+    pending = _interrupt_second_start(study, monkeypatch, scenario=2)
+    before = pending.read_bytes()
+    monkeypatch.setattr(_runner.SCENARIOS[2], "generate_dataset",
+                        lambda seed, b, omega, n: np.zeros((n, 2)))
+    with pytest.raises(ValueError, match="dataset"):
+        ds.run(study.history, study.output, check_only=check_only, allow_cpu=True)
+    assert study.calls == [(13, "ppca")] and pending.read_bytes() == before
+    assert not (study.folder / "checkpoint.json").exists()
+
+
+@pytest.mark.parametrize("fault", ["truncated", "environment"])
 def test_invalid_pending_does_not_launch_second_fit(study, monkeypatch, fault):
     pending = _interrupt_second_start(study, monkeypatch)
     if fault == "truncated":
         pending.write_bytes(b"truncated")
-    elif fault == "dataset":
-        monkeypatch.setattr(_runner.SCENARIOS[1], "generate_dataset",
-                            lambda seed, b, omega, n: np.zeros((n, 2)))
     else:
         monkeypatch.setattr(jax, "__version__", "changed")
     before = pending.read_bytes()

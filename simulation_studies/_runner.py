@@ -37,6 +37,7 @@ def _environment():
         platform=device.platform, device_kind=device.device_kind,
         matmul_precision=str(jax.config.jax_default_matmul_precision),
         prng_impl=jax.config.jax_default_prng_impl,
+        jax_random_seed_offset=jax.config.jax_random_seed_offset,
         threefry_partitionable=jax.config.jax_threefry_partitionable,
         jax_version=jax.__version__, jaxlib_version=jaxlib.__version__,
         numpy_version=np.__version__, mgp_version=mgp.__version__,

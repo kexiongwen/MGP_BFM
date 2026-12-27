@@ -168,6 +168,16 @@ benchmark host or pass its path with `--history-dir`. Each selected scenario
 needs both `experiment{scenario}_{init}_mgp/checkpoint.json` files.
 The script never updates the original checkpoints or summaries.
 
+Before fitting any chain, the script runs the same checks as `--check-only`.
+If a historical `summary.json` exists, its RE mean and sample SD must match
+the first reported replications in the checkpoint (SD is zero for one
+replication). For each unfinished pair, the script regenerates the dataset
+and verifies its hash against `ppca_pending.npz` before reusing the PPCA fit.
+
+Both runners record `jax_random_seed_offset`. The current value must match
+both historical initializations and any saved Dis* progress. Older benchmark
+files without this field are treated as having the JAX default of zero.
+
 To run one full-length pair on a GPU, then resume both scenarios, use
 
 ```bash
