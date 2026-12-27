@@ -4,6 +4,8 @@ These four scripts run the fixed-truncation MGP Gibbs sampler on the two
 synthetic scenarios in Section 6.1, each with PPCA and standard normal starts.
 Each script fits 50 independent datasets and reports the MGP entries for
 the covariance ESS, recovery error and runtime tables.
+The [paired discrepancy script](#paired-initialization-discrepancy) computes
+the two MGP discrepancy entries separately.
 
 Run the commands below from the root of the **MGP_BFM** checkout. The study
 uses the local `mgp` package and includes its own data generators, seeds and
@@ -136,6 +138,57 @@ runtime use the mean and sample SD across replications.
 `sampling_sec` includes synchronized burn-in and sampling kernels.
 Initialization, ahead-of-time compilation, host transfers and checks, ESS
 and file I/O are outside this timer.
+
+## Paired initialization discrepancy
+
+[run_dis_star.py](run_dis_star.py) reruns both initializations on each
+dataset to compute the Section 6.1 discrepancy
+
+$$
+\operatorname{Dis}^* =
+\frac{\|\widehat\Sigma_{\mathrm{PPCA}}-\widehat\Sigma_{\mathrm{norm}}\|_F}
+     {\|\Sigma^*\|_F}.
+$$
+
+The original checkpoints contain each chain's relative error. Computing the
+distance between the estimates requires both posterior mean matrices.
+The script reuses the original data and sampler seeds, float32 Gibbs settings
+and 1,000 retained draws per run. It computes each mean in float64 by summing
+the draw-wise loading products and residual variances. It skips ESS.
+
+Start with the read-only check. It validates all 50 pairs per selected
+scenario and any saved progress without running chains or writing files.
+
+```bash
+python simulation_studies/run_dis_star.py --check-only
+```
+
+On a fresh checkout, copy the original `results/` directory from the
+benchmark host or pass its path with `--history-dir`. Each selected scenario
+needs both `experiment{scenario}_{init}_mgp/checkpoint.json` files.
+The script never updates the original checkpoints or summaries.
+
+To run one full-length pair on a GPU, then resume both scenarios, use
+
+```bash
+python simulation_studies/run_dis_star.py --scenario 1 --max-reps 1
+python simulation_studies/run_dis_star.py
+```
+
+`--max-reps` counts pairs from the beginning, including completed pairs.
+The default is 50 per scenario. Set `--output-dir` or `MGP_DIS_STAR_DIR`
+to keep progress on persistent storage. By default each scenario writes to
+`simulation_studies/dis_star_results/experiment{scenario}_mgp/`.
+
+- `ppca_pending.npz` holds the first covariance until the pair is committed.
+  An interrupted second chain can resume from the saved PPCA result.
+- `checkpoint.json` records each `dis_star`, the seeds and both RE checks.
+  Keep the code, device and software versions fixed when resuming.
+- `summary.json` appears after all 50 pairs. Report `dis_star_mean` and
+  `dis_star_sd` (sample SD). Inspect `re_mismatches` and `max_abs_re_diff`
+  first. A chain is flagged if its absolute RE difference exceeds
+  $10^{-10}+10^{-8}\,\mathrm{RE}_{\mathrm{historical}}$. Check flagged
+  pairs before combining the new values with the original tables.
 
 The data design and covariance summaries follow
 [SRSR_GS at 5f42109](https://github.com/kexiongwen/SRSR_GS/tree/5f42109e8a7472f10bc52383ed9a790a28786061/simulation_studies).

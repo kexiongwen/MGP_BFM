@@ -94,6 +94,42 @@ def test_driver_restores_precision_on_failure(monkeypatch):
         _runner.mgp.set_precision(previous)
 
 
+@pytest.mark.parametrize("scenario", [1, 2])
+def test_dis_star_replays_short_gibbs_chains(small_study, monkeypatch, scenario):
+    """Recreate the original diagnostics from real draws, then backfill only Dis*."""
+    from simulation_studies import run_dis_star
+
+    ex = _runner.SCENARIOS[scenario]
+    for name, value in dict(N_REPLICATIONS=2, N_ITER=24, BURN_IN=8, THIN=2).items():
+        monkeypatch.setattr(ex, name, value)
+    monkeypatch.setattr(ex, "load_seeds", lambda: [13, 17])
+    monkeypatch.setattr(ex, "load_init_seeds", lambda data_seeds: [23, 29])
+    history = small_study / "history"
+    means = {}
+    sample = _runner.GS_MGP
+
+    def capture(X, **kwargs):
+        draws = sample(X, **kwargs)
+        cov = [b @ b.T + np.diag(v) for b, v in zip(
+            draws["B"].astype(np.float64), draws["sigma2"], strict=True)]
+        means[kwargs["init_method"], kwargs["seed"]] = np.mean(cov, axis=0)
+        return draws
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_runner, "GS_MGP", capture)
+        for start in run_dis_star.STARTS:
+            _runner.run(scenario, start, history / f"experiment{scenario}_{start}_mgp")
+    truth = getattr(ex, f"build_scenario{scenario}_truth")()[2]
+    expected = [np.linalg.norm(means["ppca", seed] - means["standard_normal", seed])
+                / np.linalg.norm(truth) for seed in ex.load_seeds()]
+    monkeypatch.setattr(ex, "compute_replication_metrics", lambda *a, **kw: pytest.fail("reran ESS"))
+    result = run_dis_star.run(history, small_study / "out", scenario=scenario, allow_cpu=True)
+    summary = result[f"experiment{scenario}_mgp"]
+    assert summary["re_mismatches"] == 0
+    assert summary["dis_star_mean"] == pytest.approx(np.mean(expected), abs=1e-12)
+    assert summary["dis_star_sd"] == pytest.approx(np.std(expected, ddof=1), abs=1e-12)
+
+
 def test_schedule_and_cpu_guard(tmp_path, monkeypatch):
     for study in (experiment1, experiment2):
         for method in ("ppca", "standard_normal"):

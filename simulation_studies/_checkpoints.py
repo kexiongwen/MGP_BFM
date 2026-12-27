@@ -36,24 +36,29 @@ def results_lock(directory: Path):
         os.close(fd)
 
 
-def atomic_write_json(path: Path, payload: dict) -> None:
-    """Keep the last complete file intact if serialization or replacement fails."""
+@contextmanager
+def atomic_output(path: Path):
+    """Replace a checkpoint only once its complete contents are on disk."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = NamedTemporaryFile("w", dir=path.parent, suffix=".tmp", delete=False, encoding="utf-8")
+    tmp = NamedTemporaryFile("wb", dir=path.parent, suffix=".tmp", delete=False)
     temp_path = Path(tmp.name)
     try:
         with tmp:
-            json.dump(payload, tmp, indent=2, allow_nan=False)
-            tmp.write("\n")
+            yield tmp
         temp_path.replace(path)
     finally:
         temp_path.unlink(missing_ok=True)
 
 
-def load_replications(ckpt_path, summary_path, config, seeds, *, init_seeds=None):
-    """Validate both files before removing superseded metrics from older checkpoints."""
+def atomic_write_json(path: Path, payload: dict) -> None:
+    with atomic_output(path) as stream:
+        stream.write((json.dumps(payload, indent=2, allow_nan=False) + "\n").encode())
+
+
+def read_checkpoint(ckpt_path, summary_path, config, seeds, *, init_seeds=None):
+    """Validate a study and its optional summary without modifying either file."""
+    checkpoint = {}
     completed = {}
-    changed = False
     for path in (ckpt_path, summary_path):
         if not path.exists():
             continue
@@ -70,9 +75,11 @@ def load_replications(ckpt_path, summary_path, config, seeds, *, init_seeds=None
                 count = state["n_replications"]
                 if (type(count) is not int or not 1 <= count <= len(completed)
                         or any(str(i) not in completed for i in range(count))
-                        or state["summary"]["n_replications"] != count):
+                        or state["summary"]["n_replications"] != count
+                        or state.get("device") != checkpoint.get("device")):
                     raise ValueError("summary has no matching checkpoint")
                 continue
+            checkpoint = state
             completed = state["replications"]
             if not isinstance(completed, dict):
                 raise ValueError("invalid replications")
@@ -83,12 +90,21 @@ def load_replications(ckpt_path, summary_path, config, seeds, *, init_seeds=None
                         or rep.get("init_seed") != (init_seeds[i] if init_seeds is not None else None)):
                     raise ValueError(f"replication {key} has incompatible seeds or index")
                 check_metrics(rep)
-                for field in ("loading_summary", "compile_sec", "initialization_sec"):
-                    if field in rep:
-                        del rep[field]
-                        changed = True
         except (ValueError, KeyError, TypeError, IndexError) as exc:
             raise ValueError(f"{message} ({exc})") from exc
+    return checkpoint
+
+
+def load_replications(ckpt_path, summary_path, config, seeds, *, init_seeds=None):
+    """Resume an original study, migrating superseded metrics only on this path."""
+    state = read_checkpoint(ckpt_path, summary_path, config, seeds, init_seeds=init_seeds)
+    completed = state.get("replications", {})
+    changed = False
+    for rep in completed.values():
+        for field in ("loading_summary", "compile_sec", "initialization_sec"):
+            if field in rep:
+                del rep[field]
+                changed = True
     if changed:
         atomic_write_json(ckpt_path, dict(**config, replications=completed))
     return completed

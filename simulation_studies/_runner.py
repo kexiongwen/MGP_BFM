@@ -31,10 +31,21 @@ def _model_kwargs(experiment, init_method, smoke):
     return kwargs
 
 
-def _configuration(scenario, kwargs, smoke):
+def _environment():
+    device = jax.devices()[0]
+    return dict(
+        platform=device.platform, device_kind=device.device_kind,
+        matmul_precision=str(jax.config.jax_default_matmul_precision),
+        prng_impl=jax.config.jax_default_prng_impl,
+        threefry_partitionable=jax.config.jax_threefry_partitionable,
+        jax_version=jax.__version__, jaxlib_version=jaxlib.__version__,
+        numpy_version=np.__version__, mgp_version=mgp.__version__,
+    )
+
+
+def _configuration(scenario, kwargs, smoke, *, include_device=True):
     experiment = SCENARIOS[scenario]
     method = kwargs["init_method"]
-    device = jax.devices()[0]
     config = dict(
         scenario=scenario, n=experiment.N, p=experiment.P, k_true=experiment.K_TRUE,
         init_title=INIT_TITLES[method], init_key=method, init_method=method,
@@ -42,15 +53,9 @@ def _configuration(scenario, kwargs, smoke):
         shrinkage_init="column_energy_plus_v_over_n_conditional_phi",
         reference="SRSR_GS@5f42109", smoke=smoke,
         n_keep=(kwargs["n_iter"] - kwargs["burn_in"]) // kwargs["thin"],
-        device=dict(
-            platform=device.platform, device_kind=device.device_kind,
-            matmul_precision=str(jax.config.jax_default_matmul_precision),
-            prng_impl=jax.config.jax_default_prng_impl,
-            threefry_partitionable=jax.config.jax_threefry_partitionable,
-            jax_version=jax.__version__, jaxlib_version=jaxlib.__version__,
-            numpy_version=np.__version__, mgp_version=mgp.__version__,
-        ),
     )
+    if include_device:
+        config["device"] = _environment()
     if scenario == 2:
         config["truth_seed"] = experiment.TRUTH_SEED
     if method == "ppca":
@@ -74,9 +79,8 @@ def _sample(X, *, precision, center, standardize, **kwargs):
             mgp.set_precision(previous)
 
 
-def _replication(experiment, config, i, seed, init_seed, truth, norm, plan):
-    B_true, omega_true, sigma_true = truth
-    X = experiment.generate_dataset(seed, B_true, omega_true, n=experiment.N)
+def _sample_chain(X, config, seed, init_seed):
+    """Use the same sampling path and retained-draw checks for both studies."""
     options = {} if init_seed is None else {"init_seed": init_seed}
     draws = _sample(X, **config["hyperparameters"], seed=seed, **options)
     B, sigma2 = draws["B"], draws["sigma2"]
@@ -84,10 +88,20 @@ def _replication(experiment, config, i, seed, init_seed, truth, norm, plan):
     if (B.shape != shape or sigma2.shape != shape[:2]
             or B.dtype != np.float32 or sigma2.dtype != np.float32):
         raise ValueError("Unexpected number, shape or precision of retained draws")
+    return draws
+
+
+def _replication(experiment, config, i, seed, init_seed, truth, norm, plan):
+    B_true, omega_true, sigma_true = truth
+    X = experiment.generate_dataset(seed, B_true, omega_true, n=experiment.N)
+    draws = _sample_chain(X, config, seed, init_seed)
     metrics = experiment.compute_replication_metrics(
-        B, sigma2, draws["sampling_sec"], sigma_true, sigma_true_norm=norm, upper_masks=plan,
+        draws["B"], draws["sigma2"], draws["sampling_sec"], sigma_true,
+        sigma_true_norm=norm, upper_masks=plan,
     )
-    metrics.update(rep_index=i, seed=seed, **options)
+    metrics.update(rep_index=i, seed=seed)
+    if init_seed is not None:
+        metrics["init_seed"] = init_seed
     check_metrics(metrics)
     return metrics
 
