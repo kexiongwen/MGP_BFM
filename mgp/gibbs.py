@@ -226,11 +226,7 @@ class GibbsMGP(BaseMGP):
         self.init_method = init_method
         self.init_seed = init_seed
 
-    def _fit_arrays(self, Xc):
-        # Posterior-moment cache (Sigma_mc_/Sigma_var_/...); a new fit must
-        # not reuse moments of the previous fit.
-        self._sigma_cache = {}
-        self.Sigma_draws_used_ = None
+    def _run_sampler(self, Xc, *, diagnostic=False):
         with warnings.catch_warnings():
             # BaseMGP._warn_theory_conditions already reports the moment
             # conditions once; suppress the duplicate driver warnings.
@@ -240,7 +236,7 @@ class GibbsMGP(BaseMGP):
             warnings.filterwarnings(
                 "ignore", message=r"a2 = .* violates the condition a2 > 1"
             )
-            out = GS_MGP(
+            return GS_MGP(
                 Xc,
                 self.K,
                 nu=self.nu,
@@ -256,7 +252,45 @@ class GibbsMGP(BaseMGP):
                 graph=self.graph,
                 init_method=self.init_method,
                 init_seed=self.init_seed,
+                diagnostic=diagnostic,
             )
+
+    def diagnose_gaussian(self, X):
+        """Run a separate FP32 chain and report Gaussian risks and failures.
+
+        Uses the same preprocessing, initialization and key schedule as fit.
+        If seed is None after a fit, reuse that fit's realized seed. Numerical
+        rounding can differ between compiled runs. No fitted state is changed.
+
+        Counts cover all sweeps, including burn-in and skipped draws. A loading
+        QR counts once per batch. The final extra score has its own flag.
+        Event sweeps start at 1, loading rows at 0 (-1 for shared systems).
+        """
+        from copy import copy
+        from ._precision import get_precision, set_precision
+
+        if self._resolve_precision() != "float32":
+            raise ValueError("Gaussian diagnostics require float32 sampling")
+        # _prepare_X writes offsets and scales. Keep them local to this run.
+        probe = copy(self)
+        if probe.seed is None:
+            probe.seed = getattr(self, "seed_", None)
+        previous = get_precision()
+        try:
+            if previous != "float32":
+                set_precision("float32")
+            probe._warn_theory_conditions()
+            return probe._run_sampler(probe._prepare_X(X), diagnostic=True)
+        finally:
+            if previous != "float32":
+                set_precision(previous)
+
+    def _fit_arrays(self, Xc):
+        # Posterior-moment cache (Sigma_mc_/Sigma_var_/...); a new fit must
+        # not reuse moments of the previous fit.
+        self._sigma_cache = {}
+        self.Sigma_draws_used_ = None
+        out = self._run_sampler(Xc)
         self.raw_output_ = out
         self.B_samples_ = out["B"]
         self.sigma2_samples_ = out["sigma2"]

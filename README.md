@@ -140,6 +140,36 @@ mgp.get_precision()                     # -> "float64"
   large `|ELBO|` can stop early on ELBO jitter.
 - JAX's x64 mode is enabled at import (needed for float64; harmless for float32).
 
+### FP32 Gaussian stability
+
+The score and loading updates screen the
+unit-diagonal precision for near dependence and check the Cholesky pivots
+and triangular solves. The relative threshold `1e-3` is a heuristic.
+Risky systems use a column-scaled augmented QR with the same standard
+normal noise and no added jitter. If any loading row triggers QR, all
+rows take that path in groups of at most 64. Zero prior scales still give
+exact zero loadings. Both paths retain the variance floor
+`sqrt(finfo(dtype).tiny)`. FP64 keeps its original Cholesky implementation.
+The FP32 random keys are unchanged, though rounding can change trajectories.
+
+To locate numerical failures or count QR fallbacks, run a separate FP32
+diagnostic chain on the same input with the same settings and seeds.
+
+```python
+gs = GibbsMGP(K=10, precision="float32", seed=2025)
+report = gs.diagnose_gaussian(X)
+print(report["first_risk"], report["first_failure"])
+print(report["score_qr_count"], report["loading_qr_count"], report["eta_last_qr"])
+```
+
+Counts cover all Gibbs sweeps through the first failure, including burn-in
+and skipped draws. Each loading batch counts once. The additional final
+score draw is flagged separately. Events use one-based sweep numbers and
+zero-based row indices (`-1` for shared systems). A risk can be handled
+successfully by QR. A failure invalidates the chain. The diagnostic scan
+does not store posterior draws or update the estimator. It compiles
+separately, so floating-point rounding may differ from a regular fit.
+
 ## Initialization
 
 `CaviMGP` defaults to the varimax spectral initialization adapted from

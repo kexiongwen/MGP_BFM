@@ -94,8 +94,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from .B_sample import B_sample
-from .eta_sample import eta_sample
+from ._diagnostics import Report, Stage
+from .B_sample import B_sample, _draw_loadings_checked
+from .eta_sample import eta_sample, _draw_scores_checked
 from .Shrinkage import phi_sample, prior_scales, shrinkage
 from .Sigma2_sample import sigma2_sample
 
@@ -112,7 +113,7 @@ _CHUNK = 500
 _CHUNK_BYTES = 256 * 2 ** 20
 
 
-def _sweep(state, key, X, nu, a1, a2, a_sigma, b_sigma):
+def _sweep(state, key, X, nu, a1, a2, a_sigma, b_sigma, *, report=None, sweep=None):
     """One MATLAB-ordered Gibbs sweep (paper steps 3 -> 1 -> 4 -> 5 -> 2).
 
     Scalar hyperparameters are traced, so changing them does not
@@ -121,13 +122,63 @@ def _sweep(state, key, X, nu, a1, a2, a_sigma, b_sigma):
     """
     B, sigma2, phi, log_delta = state
     k_eta, k_sh, k_s2, k_B = jax.random.split(key, 4)
-    eta = eta_sample(k_eta, X, B, sigma2)
+    if report is None:
+        eta = eta_sample(k_eta, X, B, sigma2)
+    else:
+        eta, info = _draw_scores_checked(k_eta, X, B, sigma2)
+        report = report.draw(sweep, Stage.SCORE, info)
     # The loading draw uses the shrinkage and residual variance entering this sweep.
     D = prior_scales(phi, log_delta)
-    B = B_sample(k_B, X, D, eta, sigma2)
-    _, phi, log_delta = shrinkage(k_sh, B, phi, log_delta, a1, a2, nu)
-    sigma2 = sigma2_sample(k_s2, X, B, eta, a_sigma, b_sigma)
-    return (B, sigma2, phi, log_delta), (B, sigma2)
+    if report is None:
+        B = B_sample(k_B, X, D, eta, sigma2)
+    else:
+        def loading():
+            draw, info = _draw_loadings_checked(k_B, X, D, eta, sigma2)
+            return draw, report.draw(sweep, Stage.LOADING, info)
+
+        B, report = jax.lax.cond(report.failed, lambda: (B, report), loading)
+
+    def finish():
+        _, local, delta = shrinkage(k_sh, B, phi, log_delta, a1, a2, nu)
+        noise = sigma2_sample(k_s2, X, B, eta, a_sigma, b_sigma)
+        if report is not None:
+            checked = report.check(sweep, Stage.PHI, local)
+            checked = checked.check(sweep, Stage.LOG_DELTA, delta)
+            checked = checked.check(sweep, Stage.SIGMA2, noise)
+            candidate = (B, noise, local, delta)
+            return jax.lax.cond(checked.failed, lambda: state, lambda: candidate), checked
+        if X.dtype == jnp.float32:
+            # A generated variance must be positive. Keep the variance floor
+            # for the Gaussian solves separate from chain validity checks.
+            valid = jnp.all(jnp.isfinite(local) & (local > 0)) & jnp.all(jnp.isfinite(delta))
+            noise = jnp.where(valid & (noise > 0), noise, jnp.nan)
+        return (B, noise, local, delta), (B, noise)
+
+    if report is not None:
+        return jax.lax.cond(report.failed, lambda: (state, report), finish)
+    return finish()
+
+
+def _diagnose_impl(state, keys, key_extra, X, nu, a1, a2, a_sigma, b_sigma):
+    """Replay every sweep without retaining draws or timing diagnostic work."""
+    def step(pair, inputs):
+        st, report = pair
+        sweep, key = inputs
+
+        def advance():
+            return _sweep(st, key, X, nu, a1, a2, a_sigma, b_sigma,
+                          report=report, sweep=sweep)
+
+        return jax.lax.cond(report.failed, lambda: pair, advance), None
+
+    numbers = jnp.arange(1, len(keys) + 1, dtype=jnp.int32)
+    (state, report), _ = jax.lax.scan(step, (state, Report.empty()), (numbers, keys))
+
+    def final_score():
+        _, info = _draw_scores_checked(key_extra, X, state[0], state[1])
+        return report.draw(len(keys) + 1, Stage.ETA_LAST, info)
+
+    return jax.lax.cond(report.failed, lambda: report, final_score)
 
 
 def _run_burn_impl(state, keys, X, nu, a1, a2, a_sigma, b_sigma):
@@ -199,6 +250,8 @@ _run_burn_graph = jax.jit(_run_burn_impl,
                           compiler_options=_GRAPH_COMPILER_OPTIONS)
 _run_keep_graph = jax.jit(_run_keep_impl, static_argnames=("thin",),
                           compiler_options=_GRAPH_COMPILER_OPTIONS)
+_diagnose = jax.jit(_diagnose_impl)
+_diagnose_graph = jax.jit(_diagnose_impl, compiler_options=_GRAPH_COMPILER_OPTIONS)
 
 
 def _chunk_sizes(total: int, p: int, K: int) -> list[int]:
@@ -243,19 +296,15 @@ def _audit_host(arrs: tuple[np.ndarray, ...], upto: int,
 
     `device_ok` carries the device-side per-sweep finiteness flag of the
     collecting runner (it audits every sweep, not just the kept draws).
-    All sampled systems are I + PSD by construction and the shrinkage
-    block is assembled in log space, so a non-finite state signals a
-    numerical anomaly OUTSIDE the guarded range; fail loudly rather
-    than silently contaminating the chain.
+    A failed FP32 Gaussian draw sets the entire array to NaN. The next
+    conditional rejects non-finite inputs, so this persists through burn-in.
     """
     if not bool(device_ok) or not all(np.isfinite(a).all() for a in arrs):
         raise FloatingPointError(
             f"non-finite state (B or sigma2) detected in the "
-            f"chunk ending at sweep {upto}; the chain is numerically "
-            "contaminated and must be discarded. This should not happen "
-            "(all systems are I + PSD and the shrinkage state is "
-            "log-space by construction) -- please report the data and "
-            "hyperparameters."
+            f"chunk ending at sweep {upto}. Discard this chain. For FP32, "
+            "rerun with the same seeds and diagnostic=True in GS_MGP to locate "
+            "the first failure."
         )
 
 
@@ -319,6 +368,8 @@ def GS_MGP(
     graph: bool = False,
     init_method: str = "prior",
     init_seed: int = 2026,
+    *,
+    diagnostic: bool = False,
 ) -> dict:
     r"""Gibbs sampler for the Bayesian factor model with the MGP
     shrinkage prior (Bhattacharya & Dunson, 2011, Section 3.1, fixed
@@ -397,6 +448,12 @@ def GS_MGP(
     init_seed : nonnegative int, default 2026
         NumPy seed for all standard normal loadings, or for spectral
         columns beyond the numerical rank. Ignored by prior and PPCA.
+    diagnostic : bool, default False
+        Run a separate FP32 diagnostic scan using the same seed schedule.
+        Return only seed, first_risk, first_failure, score_qr_count,
+        loading_qr_count (batches), and eta_last_qr. Events use one-based
+        sweeps and zero-based rows (-1 for shared systems). The extra
+        score draw is numbered n_iter + 1 and counted separately.
 
     Returns
     -------
@@ -426,6 +483,8 @@ def GS_MGP(
     Memory note: the B chain costs S*p*K*itemsize(working dtype) bytes on
     the host -- use thinning for very large p.
     """
+    if diagnostic and _F64 != jnp.float32:
+        raise ValueError("Gaussian diagnostics require float32 sampling")
     if not isinstance(init_method, str) or init_method not in (
         "spectral_varimax", "prior", "ppca", "standard_normal",
     ):
@@ -560,6 +619,10 @@ def GS_MGP(
             f"'{jax.default_backend()}'); running with the plain runners",
             RuntimeWarning,
         )
+    if diagnostic:
+        diagnose = _diagnose_graph if use_graph else _diagnose
+        report = jax.device_get(diagnose(state0, keys, key_extra, *args))
+        return dict(seed=seed, **report.as_dict())
     run_burn = _run_burn_graph if use_graph else _run_burn
     run_keep = _run_keep_graph if use_graph else _run_keep
 
@@ -633,14 +696,19 @@ def GS_MGP(
     # (eta from its exact conditional; D is deterministic in the final
     # shrinkage state).  key_extra is the reserved (n_iter + 1)-th child
     # of the up-front split, so the final eta draw uses a fresh key.
-    eta_last = eta_sample(key_extra, X, state[0], state[1])
-    D_last = prior_scales(state[2], state[3])
+    eta_last = np.asarray(eta_sample(key_extra, X, state[0], state[1]))
+    D_last = np.asarray(prior_scales(state[2], state[3]))
+    if _F64 == jnp.float32:
+        if not np.isfinite(eta_last).all():
+            raise FloatingPointError("Non-finite eta_last in the final conditional score draw")
+        if not np.isfinite(D_last).all():
+            raise FloatingPointError("Non-finite D_last in the final shrinkage state")
 
     return {
         "B": B_keep,
         "sigma2": s2_keep,
-        "eta_last": np.asarray(eta_last),
-        "D_last": np.asarray(D_last),
+        "eta_last": eta_last,
+        "D_last": D_last,
         "seed": seed,
         "initialization_method": init_method,
         "initialization_info": initialization_info,
