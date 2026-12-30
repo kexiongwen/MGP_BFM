@@ -39,6 +39,6 @@ pbmc = [
 packages = ["mgp", "mgp._gs", "mgp._vi", "mgp._rsp", "mgp._rsp.core", "mgp._rsp.kernels"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "data/test_ship.py"]
 pythonpath = ["."]
 addopts = "-p no:cacheprovider"

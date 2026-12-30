@@ -6,7 +6,7 @@ The original permutation defines a 400-person training pool and a fixed
 import argparse
 import csv
 import gzip
-from hashlib import file_digest, sha256
+from hashlib import sha256
 import json
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -128,9 +128,13 @@ def read_matrix(path, *, development=False):
     if path.suffix == ".npz":
         X, samples = _read_panel(path, probes, indices, development)
     else:
+        # Stream the same SHA-256 digest on Python 3.10 and newer.
+        digest = sha256()
         with path.open("rb") as f:
-            if file_digest(f, "sha256").hexdigest() != SERIES_SHA256:
-                raise ValueError("Unexpected GEO archive. Check the original sample order and release.")
+            while chunk := f.read(1024 * 1024):
+                digest.update(chunk)
+        if digest.hexdigest() != SERIES_SHA256:
+            raise ValueError("Unexpected GEO archive. Check the original sample order and release.")
         X, samples = _read_geo(path, probes, indices)
     if (X.shape != (len(indices), N_PROBES) or not np.isfinite(X).all()
             or samples is None or samples.shape != (len(indices),)

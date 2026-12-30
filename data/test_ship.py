@@ -85,6 +85,19 @@ def test_pools_fixed_order_and_no_test_leakage(tiny, tmp_path):
         re.load_ship_data(tmp_path / "bad.npz")
 
 
+def test_archive_checksum_covers_the_last_chunk(tiny, monkeypatch):
+    path, _ = tiny
+    # Append a second gzip member, leaving the readable expression table intact.
+    with path.open("ab") as f:
+        f.write(gzip.compress(bytes(1024 * 1024), compresslevel=0))
+    monkeypatch.setattr(prep, "SERIES_SHA256", sha256(path.read_bytes()).hexdigest())
+    prep.read_matrix(path)
+    with path.open("ab") as f:
+        f.write(gzip.compress(b"extra"))
+    with pytest.raises(ValueError, match="Unexpected GEO archive"):
+        prep.read_matrix(path)
+
+
 def test_panel_offset_and_pool_validation(tiny, tmp_path):
     raw = prep.read_matrix(tiny[0])
     order = np.random.default_rng(2025).permutation(22)

@@ -355,12 +355,28 @@ explicitly supplied non-finite `reference=` is a caller `ValueError`. With
 `assignment_backend="auto"`, RSP alignment for `K > 7` needs `optax`
 (`pip install -e ".[rsp]"`).
 
+## Section 6.2 SHIP-TREND study
+
+The [study guide](data/README.md) explains how to reproduce the MGP
+results for Tables 5 and 6 using 1,162 whole-blood expression probes from
+GSE36382. Each of 50 repetitions draws 120 participants without replacement
+from a pool of 400. Both PPCA and standard normal starts use the same subset.
+All repetitions share a fixed test set of 591 participants. The analysis
+centres each probe without rescaling it.
+
+Run the Section 6.2 tests on synthetic data without downloading the cohort.
+
+```bash
+python -m pytest -q data/test_ship.py
+```
+
 ## Repository layout
 
 ```text
 mgp/                 package: estimators and inference engines (_gs, _vi, _rsp)
 examples/            demo1.ipynb, demo2.ipynb (executed notebooks)
 simulation_studies/  Section 6.1 MGP benchmarks, seeds and diagnostics
+data/                Section 6.2 SHIP-TREND experiments and synthetic tests
 tests/               estimator, sampler and simulation checks
 MGP_CAVI.md          mean-field CAVI specification note
 Factor_Switching.md  rotation-sign-permutation alignment note
