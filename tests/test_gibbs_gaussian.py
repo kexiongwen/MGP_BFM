@@ -83,11 +83,9 @@ def test_zero_and_tiny_loading_scales(monkeypatch, dtype):
     assert draw[0, 1] == D[0, 1]
 
 
-@pytest.mark.parametrize("dtype", [np.float32], indirect=True)
-@pytest.mark.parametrize("amplitude", [0., 4096.], ids=["prior", "qr"])
+@pytest.mark.parametrize("amplitude", [0., 2.], ids=["prior", "nonzero"])
 def test_public_draws_use_unsplit_keys(dtype, amplitude):
-    # The two designs have one nonzero row [a, a]. At a=4096, adding
-    # the unit prior to a**2 rounds away in FP32, forcing augmented QR.
+    # The two designs have one potentially nonzero row [a, a].
     data = np.zeros_like(X, dtype=dtype)
     B = np.zeros((data.shape[1], 2), dtype=dtype)
     eta = np.zeros((2, data.shape[0]), dtype=dtype)
@@ -104,7 +102,7 @@ def test_public_draws_use_unsplit_keys(dtype, amplitude):
     R = np.linalg.cholesky(np.eye(2) + amplitude**2).T
     expected_eta = np.linalg.solve(R, ze)
     expected_B = np.linalg.solve(R, zb.T).T
-    # These rows are effectively prior-only even in the mixed QR batch.
+    # These rows are effectively prior-only at working precision.
     expected_B[1:3] = D[1:3] * zb[1:3]
     scores = eta_sample(ke, data, B, sigma2)
     loadings = B_sample(kb, data, D, eta, sigma2)
@@ -127,14 +125,13 @@ def test_positive_residual_variances_below_floor(dtype):
     np.testing.assert_allclose(loadings, expected, rtol=2e-6)
 
 
-@pytest.mark.parametrize("dtype", [np.float32], indirect=True)
-def test_qr_uses_same_floor_for_design_and_response(dtype):
-    sd = np.finfo(dtype).tiny ** .25
+def test_same_floor_for_design_and_response(dtype):
+    floor = np.array([np.sqrt(np.finfo(dtype).tiny)], dtype)
+    sd = np.sqrt(floor[0])
     data = np.array([[sd]], dtype)
     design = np.full((1, 2), 64. * sd, dtype)
     w = np.ones_like(design)
     key = jax.random.PRNGKey(18)
-    floor = np.array([sd * sd], dtype)
     for small in [floor / 16, np.zeros_like(floor)]:
         np.testing.assert_array_equal(eta_sample(key, data, design, small),
                                       eta_sample(key, data, design, floor))

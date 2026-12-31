@@ -32,8 +32,8 @@ matrix and is the convention used throughout the pipeline: it gives
 eta @ eta.T and eta @ X_{.j} without transposes in B_sample.py, and
 eta.T @ B_j in Sigma2_sample.py.
 
-FP32 uses the same precision solve when safe, with a scaled augmented
-QR fallback adapted from SRSR_GS (fe147b4, srsr_gs/score.py).
+FP32 uses a direct Cholesky draw adapted from SRSR_GS (e6f0bc0,
+srsr_gs/score.py) with MGP's variance floor and random key.
 
 JAX-specific notes
 ------------------
@@ -55,46 +55,21 @@ __all__ = ["eta_sample"]
 _F64 = jnp.float64  # package working precision (x64 enabled at import)
 
 
-def _score_qr(A, Y, Z):
-    # Rebuild from A even if A.T @ A overflowed in the direct path.
-    peak = jnp.maximum(1., jnp.max(jnp.abs(A), axis=0))
-    scaled, base = A / peak, 1. / peak
-    length = jnp.sqrt(base**2 + jnp.sum(scaled**2, axis=0))
-    U, d = scaled / length, base / length
-    x, failure, pivot = gaussian.augmented_qr(U, d, Y, Z)
-    failure = jnp.where(jnp.all(d >= jnp.finfo(A.dtype).tiny), failure,
-                        gaussian.Failure.SCALE)
-    return d[:, None] * x, failure, pivot
-
-
 @jax.jit
-def _sample_scores(X, B, sigma2, Z, threshold):
-    """Draw all score columns with a shared, unscaled precision factor."""
-    inputs = (jnp.all(jnp.isfinite(X)) & jnp.all(jnp.isfinite(B))
-              & jnp.all(jnp.isfinite(sigma2) & (sigma2 >= 0)))
+def _sample_scores(X, B, sigma2, Z):
+    """One shared precision factor for all n score columns."""
     sigma = gaussian.residual_sd(sigma2)[:, None]
     A, Y = B / sigma, X.T / sigma
-    representable = gaussian.finite(Y) & gaussian.finite(A)
-    invalid = jnp.where(~inputs, gaussian.Failure.INPUT,
-                        jnp.where(representable, 0, gaussian.Failure.SCALE))
     P = gaussian.product(A.T, A) + jnp.eye(B.shape[1], dtype=X.dtype)
     rhs = gaussian.product(A.T, Y)
-
-    def lower_bound():
-        # Keep the relative threshold independent of column units. Only the
-        # small screening matrix is normalized, never the design or RHS.
-        diag = jnp.diag(P)
-        inv = 1. / jnp.sqrt(diag)
-        eig = jnp.linalg.eigvalsh(inv[:, None] * P * inv)[0]
-        return jnp.where(jnp.max(diag) > 1. / jnp.finfo(X.dtype).tiny, 0., eig)
-
-    return gaussian.sample(P, rhs, Z, lower_bound, threshold, invalid,
-                           lambda: _score_qr(A, Y, Z))
+    inputs_ok = (gaussian.finite(X) & gaussian.finite(B)
+                 & jnp.all(jnp.isfinite(sigma2) & (sigma2 >= 0)))
+    return gaussian.sample(P, rhs, Z, inputs_ok, gaussian.finite(A) & gaussian.finite(Y))
 
 
 def _draw_scores_checked(key, X, B, sigma2):
     z = jax.random.normal(key, (B.shape[1], X.shape[0]), dtype=X.dtype)
-    return _sample_scores(X, B, sigma2, z, gaussian.THRESHOLD)
+    return _sample_scores(X, B, sigma2, z)
 
 
 def eta_sample(

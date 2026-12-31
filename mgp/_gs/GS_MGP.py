@@ -450,10 +450,9 @@ def GS_MGP(
         columns beyond the numerical rank. Ignored by prior and PPCA.
     diagnostic : bool, default False
         Run a separate FP32 diagnostic scan using the same seed schedule.
-        Return only seed, first_risk, first_failure, score_qr_count,
-        loading_qr_count (batches), and eta_last_qr. Events use one-based
-        sweeps and zero-based rows (-1 for shared systems). The extra
-        score draw is numbered n_iter + 1 and counted separately.
+        Return seed and first_failure. Events use one-based sweeps and
+        zero-based rows (-1 for shared systems). The extra score draw is
+        numbered n_iter + 1. Legacy risk and QR fields stay empty or zero.
 
     Returns
     -------

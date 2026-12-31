@@ -142,33 +142,35 @@ mgp.get_precision()                     # -> "float64"
 
 ### FP32 Gaussian stability
 
-The score and loading updates screen the
-unit-diagonal precision for near dependence and check the Cholesky pivots
-and triangular solves. The relative threshold `1e-3` is a heuristic.
-Risky systems use a column-scaled augmented QR with the same standard
-normal noise and no added jitter. If any loading row triggers QR, all
-rows take that path in groups of at most 64. Zero prior scales still give
-exact zero loadings. Both paths retain the variance floor
-`sqrt(finfo(dtype).tiny)`. FP64 keeps its original Cholesky implementation.
-The FP32 random keys are unchanged, though rounding can change trajectories.
+FP32 score and loading draws use direct Cholesky solves. All observations
+share one score precision, and all loading rows reuse the raw score Gram
+matrix. Zero prior scales give exact zero loadings. Both updates retain the
+variance floor `sqrt(finfo(dtype).tiny)` and the original random keys.
+Rounding can change FP32 trajectories. The FP64 implementation is unchanged.
 
-To locate numerical failures or count QR fallbacks, run a separate FP32
-diagnostic chain on the same input with the same settings and seeds.
+The sampler checks the inputs, linear systems, factors and draws. It rejects
+a draw if a squared Cholesky diagonal divided by the corresponding precision
+diagonal is at most `64 * finfo(float32).eps`. This inexpensive check catches
+severe cancellation but cannot guarantee accuracy for ill-conditioned inputs.
+Any failed row invalidates the batch and stops the fit at the chunk check.
+There is no QR retry or diagonal jitter. For very ill-conditioned problems,
+use `precision="float64"`.
+
+To locate a failure, run a separate FP32 diagnostic chain with the same
+input, settings and seeds.
 
 ```python
 gs = GibbsMGP(K=10, precision="float32", seed=2025)
 report = gs.diagnose_gaussian(X)
-print(report["first_risk"], report["first_failure"])
-print(report["score_qr_count"], report["loading_qr_count"], report["eta_last_qr"])
+print(report["first_failure"])
 ```
 
-Counts cover all Gibbs sweeps through the first failure, including burn-in
-and skipped draws. Each loading batch counts once. The additional final
-score draw is flagged separately. Events use one-based sweep numbers and
-zero-based row indices (`-1` for shared systems). A risk can be handled
-successfully by QR. A failure invalidates the chain. The diagnostic scan
-does not store posterior draws or update the estimator. It compiles
-separately, so floating-point rounding may differ from a regular fit.
+The diagnostic scan checks burn-in, skipped draws and the final score draw
+at sweep `n_iter + 1`. It reports the first failure using one-based sweeps
+and zero-based rows (`-1` for shared systems). For compatibility,
+`first_risk` stays `None`, both QR counts stay zero and `eta_last_qr` stays
+`False`. The scan leaves fitted state unchanged and compiles separately,
+so rounding may differ from a regular fit.
 
 ## Initialization
 

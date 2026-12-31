@@ -256,15 +256,16 @@ class GibbsMGP(BaseMGP):
             )
 
     def diagnose_gaussian(self, X):
-        """Run a separate FP32 chain and report Gaussian risks and failures.
+        """Run a separate FP32 chain and report its first numerical failure.
 
         Uses the same preprocessing, initialization and key schedule as fit.
         If seed is None after a fit, reuse that fit's realized seed. Numerical
         rounding can differ between compiled runs. No fitted state is changed.
 
-        Counts cover all sweeps, including burn-in and skipped draws. A loading
-        QR counts once per batch. The final extra score has its own flag.
-        Event sweeps start at 1, loading rows at 0 (-1 for shared systems).
+        Checks include burn-in, skipped draws and the final extra score.
+        Sweeps start at 1, loading rows at 0 (-1 for shared systems).
+        For compatibility first_risk remains None, both QR counts remain
+        zero and eta_last_qr remains False.
         """
         from copy import copy
         from ._precision import get_precision, set_precision

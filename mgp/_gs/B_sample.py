@@ -51,9 +51,8 @@ shrunk coordinates.  The formulas in terms of G, H and W_j extend
 continuously to zero scales.  At w_jk = 0 the corresponding coordinate
 decouples in M_j and the returned B_jk is zero.
 
-In FP32 we first normalize score rows, then screen for relative loss
-of precision. Risky batches use a column-scaled augmented QR. These
-routines are adapted from SRSR_GS (fe147b4, srsr_gs/loading.py).
+The direct FP32 Cholesky draw is adapted from SRSR_GS (e6f0bc0,
+srsr_gs/loading.py) with MGP's zero scales, variance floor and random key.
 
 JAX-specific notes
 ------------------
@@ -66,7 +65,6 @@ JAX-specific notes
 import jax
 import jax.numpy as jnp
 import jax.scipy.linalg as jsla
-from jax import lax
 
 from . import _gaussian as gaussian
 
@@ -75,116 +73,35 @@ __all__ = ["B_sample"]
 _F64 = jnp.float64  # package working precision (x64 enabled at import)
 
 
-def _loading_design(E, w, sigma):
-    """Represent the unscaled design E.T W_j / sigma_j as F.T diag(t_j).
-
-    Taking norms before the shared Gram product prevents a tiny score row
-    from disappearing in E @ E.T before multiplication by a large w.
-    """
-    peak = jnp.max(jnp.abs(E), axis=1)
-    unit = E / jnp.where(peak > 0, peak, 1.)[:, None]
-    length = jnp.sqrt(jnp.sum(unit**2, axis=1))
-    F = unit / jnp.where(length > 0, length, 1.)[:, None]
-
-    # Normalize the pair (sigma, w * ||E_k||) without squaring large values.
-    # A zero MGP scale decouples the coordinate even if the row norm
-    # would overflow. Keep t=h=0 and d=1 in both design paths.
-    inactive = (w == 0) | (peak == 0)
-    size = jnp.where(inactive, 0., w * (peak * length))
-    ordinary = jnp.isfinite(size) & ((size >= jnp.finfo(w.dtype).tiny) | inactive)
-
-    def direct():
-        scale = jnp.maximum(sigma, size)
-        return size / sigma, sigma / scale, size / scale
-
-    def scaled():
-        # The product itself can overflow or underflow even when both
-        # normalized weights are representable. Align exponents first.
-        a, i = jnp.frexp(sigma)
-        b, j = jnp.frexp(w)
-        c, k = jnp.frexp(peak)
-        exp = jnp.where(inactive, i, j + k)
-        common = jnp.maximum(i, exp)
-        x = jnp.ldexp(a, i - common)
-        y = jnp.where(inactive, 0., jnp.ldexp(b * c * length, exp - common))
-        return y / x, x, y
-
-    # d and h are used only for scale checks, spectral screening and QR.
-    t, a, b = lax.cond(jnp.all(ordinary), direct, scaled)
-    norm = jnp.sqrt(a**2 + b**2)
-    return F, t, a / norm, b / norm
-
-
-def _loading_bound(C, d, h, threshold):
-    # H_j = D_j^2 + G_j C G_j, G_j^2 = I - D_j^2. One spectral
-    # decomposition bounds every row, including under a rank-deficient C.
-    gamma = jnp.clip(jnp.linalg.eigvalsh(C)[0], 0., 1.)
-    delta = jnp.min(d**2, axis=1)
-    shared = gamma + (1. - gamma) * delta
-
-    def tighten():
-        diag = jnp.diag(C)
-        off = jnp.abs(C - gaussian.diagonal(diag))
-        radii = h * gaussian.product(h, off)
-        discs = jnp.min(d**2 + h**2 * diag - radii, axis=1)
-        return jnp.maximum(shared, discs)
-
-    bound = lax.cond(jnp.any(shared <= threshold), tighten, lambda: shared)
-    return jnp.where(delta < jnp.finfo(d.dtype).tiny, 0., bound)
-
-
-def _loading_qr(F, h, d, Y, Z):
-    """All rows take QR, in bounded batches with no new random draws."""
-    def solve(args):
-        weights, prior, y, z = args
-        return gaussian.augmented_qr(F.T * weights[..., None, :], prior, y, z)
-
-    if d.shape[0] <= 64:
-        return solve((h, d, Y, Z))
-    # Only the current batch materializes the padded augmented designs.
-    return lax.map(solve, (h, d, Y, Z), batch_size=64)
-
-
 @jax.jit
-def _sample_loadings(X, E, w, sigma2, Z, threshold):
+def _sample_loadings(X, E, w, sigma2, Z):
+    """Use the raw score Gram matrix for all p prior-whitened systems."""
     sigma = gaussian.residual_sd(sigma2)[:, None]
     Y = X.T / sigma
-    F, t, d, h = _loading_design(E, w, sigma)
-    inputs = (jnp.all(jnp.isfinite(E)) & jnp.all(jnp.isfinite(X), axis=0)
-              & jnp.all(jnp.isfinite(w) & (w >= 0), axis=1)
-              & jnp.isfinite(sigma2) & (sigma2 >= 0))
-    # Even if d is normal, w*d can vanish before the final multiplication,
-    # erasing the conditional noise and potentially a representable mean.
-    scale = w * d
-    tiny = jnp.finfo(X.dtype).tiny
-    representable = (jnp.all(jnp.isfinite(Y), axis=1) & gaussian.finite(F)
-                     & jnp.all((d >= tiny) & jnp.isfinite(h)
-                               & ((w == 0) | (scale >= tiny)) & jnp.isfinite(scale), axis=1))
-    invalid = jnp.where(~inputs, gaussian.Failure.INPUT,
-                        jnp.where(representable, 0, gaussian.Failure.SCALE))
+    gram = gaussian.product(E, E.T)
+    cross = gaussian.product(Y, E.T)
+    scales = w / sigma
+    # A zero MGP scale removes its coordinate even if an unused product overflows.
+    active = w > 0
+    scaled = scales[:, :, None] * gram * scales[:, None, :]
+    P = jnp.where(active[:, :, None] & active[:, None, :], scaled, 0.)
+    P = P + jnp.eye(E.shape[0], dtype=X.dtype)
+    rhs = jnp.where(active, scales * cross, 0.)
 
-    C = gaussian.product(F, F.T)
-    # Zero rows have h=0. Give their unused directions unit diagonal so
-    # they don't force the eigenvalue bound to zero for every loading.
-    C = C + gaussian.diagonal((jnp.diag(C) == 0).astype(C.dtype))
-    # Solve directly in prior-whitened coordinates, with unit prior precision.
-    P = t[:, :, None] * C * t[:, None, :] + jnp.eye(E.shape[0], dtype=X.dtype)
-    rhs = t * gaussian.product(Y, F.T)
-
-    def qr():
-        x, failure, pivot = _loading_qr(F, h, d, Y[..., None], Z[..., None])
-        return scale[..., None] * x, failure, pivot
-
-    draw, info = gaussian.sample(
-        P, rhs[..., None], Z[..., None],
-        lambda: _loading_bound(C, d, h, threshold), threshold, invalid,
-        qr, prior_scale=w)
+    inputs_ok = (gaussian.finite(E) & jnp.all(jnp.isfinite(X), axis=0)
+                 & jnp.all(jnp.isfinite(w) & (w >= 0), axis=1)
+                 & jnp.isfinite(sigma2) & (sigma2 >= 0))
+    # A nonzero score row can vanish when squared before scaling by w/sigma.
+    vanished = (jnp.diag(gram) == 0) & jnp.any(E != 0, axis=1)
+    scale_ok = jnp.all(jnp.isfinite(Y), axis=1) & ~jnp.any(vanished & active, axis=1)
+    draw, info = gaussian.sample(P, rhs[..., None], Z[..., None], inputs_ok, scale_ok,
+                                 prior_scale=w)
     return draw[..., 0], info
 
 
 def _draw_loadings_checked(key, X, D, eta, sigma2):
     z = jax.random.normal(key, D.shape, dtype=X.dtype)
-    return _sample_loadings(X, eta, D, sigma2, z, gaussian.THRESHOLD)
+    return _sample_loadings(X, eta, D, sigma2, z)
 
 
 def B_sample(
